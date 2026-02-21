@@ -1,0 +1,332 @@
+// ABOUTME: Load Address Generation Unit per spec Section 4.4.
+// ABOUTME: Computes effective addresses for load operations, 1 cycle latency, ~10K gates per unit.
+
+// Address adder (base + offset)
+module address_adder(
+    input [63:0] base,
+    input [63:0] offset,
+    output [63:0] effective_addr
+);
+    // 64-bit addition for address calculation
+    // Uses ripple-carry for simplicity (could use carry-lookahead for speed)
+    wire [63:0] sum;
+    wire [63:0] carry;
+
+    // First bit
+    assign sum[0] = base[0] ^ offset[0];
+    assign carry[0] = base[0] & offset[0];
+
+    // Remaining bits
+    generate for (bit = 1; bit < 64; bit = bit + 1) begin
+        assign sum[bit] = base[bit] ^ offset[bit] ^ carry[bit-1];
+        assign carry[bit] = (base[bit] & offset[bit]) |
+                           (base[bit] & carry[bit-1]) |
+                           (offset[bit] & carry[bit-1]);
+    end endgenerate
+
+    assign effective_addr = sum;
+endmodule
+
+// Memory alignment checker
+module alignment_checker(
+    input [63:0] addr,
+    input [2:0] size,          // 000=byte, 001=half, 010=word, 011=double
+    output aligned,
+    output [2:0] misalign_type  // Type of misalignment for exception handling
+);
+    // Check alignment based on access size
+    wire byte_access = (size == 3'b000);
+    wire half_access = (size == 3'b001);
+    wire word_access = (size == 3'b010);
+    wire double_access = (size == 3'b011);
+
+    // Alignment requirements:
+    // Byte: any address OK
+    // Half: addr[0] must be 0
+    // Word: addr[1:0] must be 0
+    // Double: addr[2:0] must be 0
+
+    wire half_aligned = ~addr[0];
+    wire word_aligned = ~(|addr[1:0]);
+    wire double_aligned = ~(|addr[2:0]);
+
+    assign aligned = byte_access ? 1'b1 :
+                    half_access ? half_aligned :
+                    word_access ? word_aligned :
+                    double_access ? double_aligned :
+                    1'b1;
+
+    // Misalignment type for exception
+    assign misalign_type = ~aligned ? size : 3'b000;
+endmodule
+
+// TLB lookup interface (simplified - actual TLB is in memory hierarchy)
+module tlb_request(
+    input [63:0] virtual_addr,
+    input valid,
+    input is_load,
+
+    output [63:0] vpn,          // Virtual page number for TLB lookup
+    output [11:0] page_offset,  // Page offset (4KB pages)
+    output request_valid
+);
+    // Extract page number (assuming 4KB pages, 12-bit offset)
+    assign vpn = {12'b0, virtual_addr[63:12]};
+    assign page_offset = virtual_addr[11:0];
+    assign request_valid = valid;
+endmodule
+
+// Load forwarding check (checks if store queue has matching address)
+module store_forward_check(
+    input [63:0] load_addr,
+    input [2:0] load_size,
+    input valid,
+
+    // Store queue addresses (simplified - 8 most recent stores)
+    input [63:0] sq_addr_0,
+    input [63:0] sq_addr_1,
+    input [63:0] sq_addr_2,
+    input [63:0] sq_addr_3,
+    input [63:0] sq_addr_4,
+    input [63:0] sq_addr_5,
+    input [63:0] sq_addr_6,
+    input [63:0] sq_addr_7,
+    input [7:0] sq_valid,
+    input [2:0] sq_size_0,
+    input [2:0] sq_size_1,
+    input [2:0] sq_size_2,
+    input [2:0] sq_size_3,
+    input [2:0] sq_size_4,
+    input [2:0] sq_size_5,
+    input [2:0] sq_size_6,
+    input [2:0] sq_size_7,
+
+    output forward_hit,         // Can forward from store queue
+    output [2:0] forward_idx,   // Which store queue entry
+    output partial_forward      // Only partial data available
+);
+    // Address match detection (cache line granularity for simplicity)
+    wire [7:0] addr_match;
+    assign addr_match[0] = sq_valid[0] & (load_addr[63:3] == sq_addr_0[63:3]);
+    assign addr_match[1] = sq_valid[1] & (load_addr[63:3] == sq_addr_1[63:3]);
+    assign addr_match[2] = sq_valid[2] & (load_addr[63:3] == sq_addr_2[63:3]);
+    assign addr_match[3] = sq_valid[3] & (load_addr[63:3] == sq_addr_3[63:3]);
+    assign addr_match[4] = sq_valid[4] & (load_addr[63:3] == sq_addr_4[63:3]);
+    assign addr_match[5] = sq_valid[5] & (load_addr[63:3] == sq_addr_5[63:3]);
+    assign addr_match[6] = sq_valid[6] & (load_addr[63:3] == sq_addr_6[63:3]);
+    assign addr_match[7] = sq_valid[7] & (load_addr[63:3] == sq_addr_7[63:3]);
+
+    // Check if any store matches (priority to youngest = highest index)
+    assign forward_hit = valid & (|addr_match);
+
+    // Priority encoder for youngest matching store
+    assign forward_idx = addr_match[7] ? 3'd7 :
+                        addr_match[6] ? 3'd6 :
+                        addr_match[5] ? 3'd5 :
+                        addr_match[4] ? 3'd4 :
+                        addr_match[3] ? 3'd3 :
+                        addr_match[2] ? 3'd2 :
+                        addr_match[1] ? 3'd1 :
+                        3'd0;
+
+    // Check for partial forwarding (store doesn't cover entire load)
+    // Simplified: compare sizes
+    wire [2:0] match_size = addr_match[7] ? sq_size_7 :
+                           addr_match[6] ? sq_size_6 :
+                           addr_match[5] ? sq_size_5 :
+                           addr_match[4] ? sq_size_4 :
+                           addr_match[3] ? sq_size_3 :
+                           addr_match[2] ? sq_size_2 :
+                           addr_match[1] ? sq_size_1 :
+                           sq_size_0;
+
+    assign partial_forward = forward_hit & (match_size < load_size);
+endmodule
+
+// Load AGU core
+module load_agu(
+    input clk,
+    input rst,
+
+    // Operands from register file
+    input [63:0] base_addr,
+    input [63:0] offset,        // Sign-extended immediate
+
+    // Control
+    input [2:0] mem_size,       // Load size (byte/half/word/double)
+    input is_unsigned,          // Zero-extend vs sign-extend result
+    input valid_in,
+
+    // Output to memory system
+    output [63:0] effective_addr,
+    output [63:0] vpn,
+    output [11:0] page_offset,
+    output aligned,
+    output valid_out,
+    output [2:0] size_out,
+    output unsigned_out
+);
+    // Compute effective address
+    wire [63:0] addr;
+    address_adder adder(
+        .base(base_addr),
+        .offset(offset),
+        .effective_addr(addr)
+    );
+
+    // Check alignment
+    wire addr_aligned;
+    wire [2:0] misalign_type;
+    alignment_checker align_check(
+        .addr(addr),
+        .size(mem_size),
+        .aligned(addr_aligned),
+        .misalign_type(misalign_type)
+    );
+
+    // Generate TLB request
+    wire [63:0] tlb_vpn;
+    wire [11:0] tlb_offset;
+    wire tlb_valid;
+    tlb_request tlb_req(
+        .virtual_addr(addr),
+        .valid(valid_in),
+        .is_load(1'b1),
+        .vpn(tlb_vpn),
+        .page_offset(tlb_offset),
+        .request_valid(tlb_valid)
+    );
+
+    // Output assignments
+    assign effective_addr = addr;
+    assign vpn = tlb_vpn;
+    assign page_offset = tlb_offset;
+    assign aligned = addr_aligned;
+    assign valid_out = valid_in;
+    assign size_out = mem_size;
+    assign unsigned_out = is_unsigned;
+endmodule
+
+// Complete Load AGU with ROB interface
+module load_agu_unit(
+    input clk,
+    input rst,
+
+    // Issue interface
+    input [63:0] rs1_val,       // Base address
+    input [63:0] imm_val,       // Offset (sign-extended)
+    input [2:0] mem_size,
+    input is_unsigned,
+    input valid_in,
+    input [7:0] rob_index,
+    input [8:0] dest_phys_reg,
+    input [6:0] lq_index,       // Load queue entry
+
+    // Store queue interface for forwarding check
+    input [63:0] sq_addr_0,
+    input [63:0] sq_addr_1,
+    input [63:0] sq_addr_2,
+    input [63:0] sq_addr_3,
+    input [63:0] sq_addr_4,
+    input [63:0] sq_addr_5,
+    input [63:0] sq_addr_6,
+    input [63:0] sq_addr_7,
+    input [7:0] sq_valid,
+    input [2:0] sq_size_0,
+    input [2:0] sq_size_1,
+    input [2:0] sq_size_2,
+    input [2:0] sq_size_3,
+    input [2:0] sq_size_4,
+    input [2:0] sq_size_5,
+    input [2:0] sq_size_6,
+    input [2:0] sq_size_7,
+
+    // Output to memory system
+    output [63:0] effective_addr,
+    output [63:0] vpn,
+    output [11:0] page_offset,
+    output aligned,
+    output valid_out,
+    output [2:0] size_out,
+    output unsigned_out,
+    output [7:0] rob_index_out,
+    output [8:0] dest_phys_reg_out,
+    output [6:0] lq_index_out,
+
+    // Store forwarding result
+    output forward_hit,
+    output [2:0] forward_idx,
+    output partial_forward
+);
+    // AGU core
+    wire [63:0] addr;
+    wire [63:0] tlb_vpn;
+    wire [11:0] tlb_page_offset;
+    wire addr_aligned;
+    wire agu_valid;
+    wire [2:0] agu_size;
+    wire agu_unsigned;
+
+    load_agu agu(
+        .clk(clk),
+        .rst(rst),
+        .base_addr(rs1_val),
+        .offset(imm_val),
+        .mem_size(mem_size),
+        .is_unsigned(is_unsigned),
+        .valid_in(valid_in),
+        .effective_addr(addr),
+        .vpn(tlb_vpn),
+        .page_offset(tlb_page_offset),
+        .aligned(addr_aligned),
+        .valid_out(agu_valid),
+        .size_out(agu_size),
+        .unsigned_out(agu_unsigned)
+    );
+
+    // Store-to-load forwarding check
+    wire fwd_hit;
+    wire [2:0] fwd_idx;
+    wire partial_fwd;
+
+    store_forward_check fwd_check(
+        .load_addr(addr),
+        .load_size(mem_size),
+        .valid(valid_in),
+        .sq_addr_0(sq_addr_0),
+        .sq_addr_1(sq_addr_1),
+        .sq_addr_2(sq_addr_2),
+        .sq_addr_3(sq_addr_3),
+        .sq_addr_4(sq_addr_4),
+        .sq_addr_5(sq_addr_5),
+        .sq_addr_6(sq_addr_6),
+        .sq_addr_7(sq_addr_7),
+        .sq_valid(sq_valid),
+        .sq_size_0(sq_size_0),
+        .sq_size_1(sq_size_1),
+        .sq_size_2(sq_size_2),
+        .sq_size_3(sq_size_3),
+        .sq_size_4(sq_size_4),
+        .sq_size_5(sq_size_5),
+        .sq_size_6(sq_size_6),
+        .sq_size_7(sq_size_7),
+        .forward_hit(fwd_hit),
+        .forward_idx(fwd_idx),
+        .partial_forward(partial_fwd)
+    );
+
+    // Output assignments
+    assign effective_addr = addr;
+    assign vpn = tlb_vpn;
+    assign page_offset = tlb_page_offset;
+    assign aligned = addr_aligned;
+    assign valid_out = agu_valid;
+    assign size_out = agu_size;
+    assign unsigned_out = agu_unsigned;
+    assign rob_index_out = rob_index;
+    assign dest_phys_reg_out = dest_phys_reg;
+    assign lq_index_out = lq_index;
+    assign forward_hit = fwd_hit;
+    assign forward_idx = fwd_idx;
+    assign partial_forward = partial_fwd;
+endmodule

@@ -1,0 +1,59 @@
+// ABOUTME: Single-bit register cell with read and write ports.
+// ABOUTME: Gate count: 12 gates (4 NANDs for SR latch + control logic).
+
+// D flip-flop using NAND gates (edge-triggered)
+// This forms the basic storage element for all register files
+module dff(input d, clk, output q, qn);
+    // Master latch (level-sensitive to clock high)
+    wire s1 = ~(d & clk);
+    wire r1 = ~(~d & clk);
+    wire qm = ~(s1 & qmn);
+    wire qmn = ~(r1 & qm);
+
+    // Slave latch (level-sensitive to clock low)
+    wire clkn = ~clk;
+    wire s2 = ~(qm & clkn);
+    wire r2 = ~(qmn & clkn);
+    wire q = ~(s2 & qn);
+    wire qn = ~(r2 & q);
+endmodule
+
+// Register cell with write enable
+// Only updates when write_enable is high during clock edge
+module reg_cell(input d, clk, we, output q);
+    // Mux: select between current value and new data based on write enable
+    wire d_mux = (d & we) | (q & ~we);
+
+    // D flip-flop stores the value
+    dff storage(
+        .d(d_mux),
+        .clk(clk),
+        .q(q),
+        .qn()
+    );
+endmodule
+
+// Multi-read port register cell
+// Supports 2 simultaneous reads and 1 write
+module reg_cell_2r1w(
+    input d,
+    input clk,
+    input we,
+    input re0, re1,
+    output q0, q1
+);
+    // Storage flip-flop
+    wire stored;
+    reg_cell storage(
+        .d(d),
+        .clk(clk),
+        .we(we),
+        .q(stored)
+    );
+
+    // Read port 0: tristate output
+    wire q0 = stored & re0;
+
+    // Read port 1: tristate output
+    wire q1 = stored & re1;
+endmodule

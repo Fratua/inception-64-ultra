@@ -1,0 +1,396 @@
+// ABOUTME: TAGE tagged history tables per spec Section 4.3.1.
+// ABOUTME: 6 tables × 2K entries with geometric history lengths (4-128 bits), ~80K gates.
+
+// TAGE table entry:
+// - tag: partial tag from PC/history (10 bits)
+// - counter: 3-bit saturating counter for prediction
+// - useful: 2-bit usefulness counter
+module tage_entry(
+    input clk,
+    input rst,
+
+    // Read interface
+    output [9:0] tag,
+    output [2:0] counter,
+    output [1:0] useful,
+    output prediction,
+
+    // Write interface
+    input write_en,
+    input [9:0] write_tag,
+    input [2:0] write_counter,
+    input [1:0] write_useful,
+
+    // Update interface
+    input update_counter_en,
+    input update_taken,
+    input update_useful_en,
+    input update_useful_inc
+);
+    // Tag storage (10 bits)
+    wire [9:0] stored_tag;
+    generate for (bit = 0; bit < 10; bit = bit + 1) begin
+        wire d_in = write_en ? write_tag[bit] : stored_tag[bit];
+        dff tag_ff(
+            .d(d_in),
+            .clk(clk),
+            .q(stored_tag[bit]),
+            .qn()
+        );
+    end endgenerate
+    assign tag = stored_tag;
+
+    // Counter storage (3-bit saturating)
+    wire [2:0] stored_counter;
+    wire [2:0] next_counter;
+
+    // Saturating counter logic
+    wire [2:0] inc_counter = (stored_counter == 3'b111) ? 3'b111 : stored_counter + 1;
+    wire [2:0] dec_counter = (stored_counter == 3'b000) ? 3'b000 : stored_counter - 1;
+
+    assign next_counter =
+        write_en ? write_counter :
+        (update_counter_en & update_taken) ? inc_counter :
+        (update_counter_en & ~update_taken) ? dec_counter :
+        stored_counter;
+
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff cnt_ff(
+            .d(next_counter[bit]),
+            .clk(clk),
+            .q(stored_counter[bit]),
+            .qn()
+        );
+    end endgenerate
+    assign counter = stored_counter;
+
+    // Prediction: taken if counter >= 4 (MSB set)
+    assign prediction = stored_counter[2];
+
+    // Useful counter storage (2-bit)
+    wire [1:0] stored_useful;
+    wire [1:0] next_useful;
+
+    wire [1:0] inc_useful = (stored_useful == 2'b11) ? 2'b11 : stored_useful + 1;
+    wire [1:0] dec_useful = (stored_useful == 2'b00) ? 2'b00 : stored_useful - 1;
+
+    assign next_useful =
+        write_en ? write_useful :
+        (update_useful_en & update_useful_inc) ? inc_useful :
+        (update_useful_en & ~update_useful_inc) ? dec_useful :
+        stored_useful;
+
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        dff useful_ff(
+            .d(next_useful[bit]),
+            .clk(clk),
+            .q(stored_useful[bit]),
+            .qn()
+        );
+    end endgenerate
+    assign useful = stored_useful;
+endmodule
+
+// Single TAGE tagged table (2K entries)
+// History length is a parameter (4, 8, 16, 32, 64, or 128 bits)
+module tage_tagged_table(
+    input clk,
+    input rst,
+
+    // Prediction interface
+    input [63:0] pc,
+    input [127:0] history,       // Global branch history
+    input [6:0] history_len,     // History length for this table
+
+    output hit,                   // Tag match
+    output prediction,
+    output [10:0] index_out,      // For update
+
+    // Update interface
+    input update_en,
+    input [10:0] update_index,
+    input [9:0] update_tag,
+    input update_taken,
+    input update_useful_en,
+    input update_useful_inc,
+    input allocate_en,
+    input [2:0] alloc_counter,
+    input [1:0] alloc_useful
+);
+    parameter TABLE_SIZE = 2048;  // 2K entries
+    parameter INDEX_BITS = 11;
+
+    // Hash PC with history for index
+    // Use XOR folding of history with PC
+    wire [10:0] history_fold;
+    generate for (bit = 0; bit < 11; bit = bit + 1) begin
+        // Fold history into 11-bit value
+        wire fold_bit = history[bit] ^ history[bit + 11] ^
+                       history[bit + 22] ^ history[bit + 33] ^
+                       history[bit + 44] ^ history[bit + 55];
+        assign history_fold[bit] = fold_bit;
+    end endgenerate
+
+    wire [10:0] pred_index = pc[12:2] ^ history_fold;
+
+    // Tag computation: different hash for tag
+    wire [9:0] computed_tag;
+    generate for (bit = 0; bit < 10; bit = bit + 1) begin
+        wire tag_bit = pc[bit + 13] ^ history[bit + 66] ^
+                      history[bit + 77] ^ history[bit + 88];
+        assign computed_tag[bit] = tag_bit;
+    end endgenerate
+
+    // Decoder for table access
+    wire [2047:0] pred_sel;
+    decoder_11to2048 decoder(
+        .sel(pred_index),
+        .en(1'b1),
+        .out(pred_sel)
+    );
+
+    // Update decoder
+    wire [2047:0] update_sel;
+    decoder_11to2048 update_decoder(
+        .sel(update_index),
+        .en(update_en | allocate_en),
+        .out(update_sel)
+    );
+
+    // Table entries
+    wire [9:0] entry_tags[2047:0];
+    wire [2:0] entry_counters[2047:0];
+    wire [1:0] entry_usefuls[2047:0];
+    wire entry_preds[2047:0];
+
+    generate for (i = 0; i < TABLE_SIZE; i = i + 1) begin
+        wire entry_write = update_sel[i] & allocate_en;
+        wire entry_update_cnt = update_sel[i] & update_en;
+        wire entry_update_useful = update_sel[i] & update_useful_en;
+
+        tage_entry entry(
+            .clk(clk),
+            .rst(rst),
+            .tag(entry_tags[i]),
+            .counter(entry_counters[i]),
+            .useful(entry_usefuls[i]),
+            .prediction(entry_preds[i]),
+            .write_en(entry_write),
+            .write_tag(update_tag),
+            .write_counter(alloc_counter),
+            .write_useful(alloc_useful),
+            .update_counter_en(entry_update_cnt),
+            .update_taken(update_taken),
+            .update_useful_en(entry_update_useful),
+            .update_useful_inc(update_useful_inc)
+        );
+    end endgenerate
+
+    // Tag comparison for hit detection
+    wire [2047:0] tag_matches;
+    generate for (i = 0; i < TABLE_SIZE; i = i + 1) begin
+        assign tag_matches[i] = (entry_tags[i] == computed_tag) & pred_sel[i];
+    end endgenerate
+
+    assign hit = |tag_matches;
+
+    // Select prediction from matching entry
+    wire [2047:0] selected_preds;
+    generate for (i = 0; i < TABLE_SIZE; i = i + 1) begin
+        assign selected_preds[i] = entry_preds[i] & tag_matches[i];
+    end endgenerate
+
+    assign prediction = |selected_preds;
+    assign index_out = pred_index;
+endmodule
+
+// 11-to-2048 decoder
+module decoder_11to2048(input [10:0] sel, input en, output [2047:0] out);
+    wire [511:0] groups[3:0];
+
+    // 4 groups of 512 outputs
+    generate for (i = 0; i < 4; i = i + 1) begin
+        wire group_en = en & (sel[10:9] == i);
+        decoder_9to512 dec(
+            .sel(sel[8:0]),
+            .en(group_en),
+            .out(groups[i])
+        );
+    end endgenerate
+
+    assign out = {groups[3], groups[2], groups[1], groups[0]};
+endmodule
+
+// Complete TAGE predictor with 6 tagged tables
+module tage_predictor(
+    input clk,
+    input rst,
+
+    // Prediction interface
+    input [63:0] pc,
+    input [127:0] history,
+    output prediction,
+    output [2:0] provider,       // Which table provided prediction (0 = base)
+    output [10:0] provider_index,
+
+    // Update interface
+    input update_en,
+    input [63:0] update_pc,
+    input [127:0] update_history,
+    input update_taken,
+    input [2:0] update_provider,
+    input [10:0] update_index
+);
+    // History lengths for 6 tables: 4, 8, 16, 32, 64, 128 bits
+    parameter HIST_LEN_0 = 4;
+    parameter HIST_LEN_1 = 8;
+    parameter HIST_LEN_2 = 16;
+    parameter HIST_LEN_3 = 32;
+    parameter HIST_LEN_4 = 64;
+    parameter HIST_LEN_5 = 128;
+
+    // Base predictor
+    wire base_pred;
+    wire [12:0] base_index;
+
+    tage_base_predictor base(
+        .clk(clk),
+        .rst(rst),
+        .pc(pc),
+        .prediction(base_pred),
+        .index_out(base_index),
+        .update_en(update_en & (update_provider == 0)),
+        .update_index(update_index[12:0]),
+        .update_taken(update_taken)
+    );
+
+    // Tagged tables
+    wire [5:0] table_hits;
+    wire [5:0] table_preds;
+    wire [10:0] table_indices[5:0];
+
+    tage_tagged_table table0(
+        .clk(clk), .rst(rst),
+        .pc(pc), .history(history), .history_len(HIST_LEN_0),
+        .hit(table_hits[0]), .prediction(table_preds[0]),
+        .index_out(table_indices[0]),
+        .update_en(update_en & (update_provider == 1)),
+        .update_index(update_index),
+        .update_tag(update_pc[22:13]),
+        .update_taken(update_taken),
+        .update_useful_en(1'b0),
+        .update_useful_inc(1'b0),
+        .allocate_en(1'b0),
+        .alloc_counter(3'b100),
+        .alloc_useful(2'b0)
+    );
+
+    tage_tagged_table table1(
+        .clk(clk), .rst(rst),
+        .pc(pc), .history(history), .history_len(HIST_LEN_1),
+        .hit(table_hits[1]), .prediction(table_preds[1]),
+        .index_out(table_indices[1]),
+        .update_en(update_en & (update_provider == 2)),
+        .update_index(update_index),
+        .update_tag(update_pc[22:13]),
+        .update_taken(update_taken),
+        .update_useful_en(1'b0),
+        .update_useful_inc(1'b0),
+        .allocate_en(1'b0),
+        .alloc_counter(3'b100),
+        .alloc_useful(2'b0)
+    );
+
+    tage_tagged_table table2(
+        .clk(clk), .rst(rst),
+        .pc(pc), .history(history), .history_len(HIST_LEN_2),
+        .hit(table_hits[2]), .prediction(table_preds[2]),
+        .index_out(table_indices[2]),
+        .update_en(update_en & (update_provider == 3)),
+        .update_index(update_index),
+        .update_tag(update_pc[22:13]),
+        .update_taken(update_taken),
+        .update_useful_en(1'b0),
+        .update_useful_inc(1'b0),
+        .allocate_en(1'b0),
+        .alloc_counter(3'b100),
+        .alloc_useful(2'b0)
+    );
+
+    tage_tagged_table table3(
+        .clk(clk), .rst(rst),
+        .pc(pc), .history(history), .history_len(HIST_LEN_3),
+        .hit(table_hits[3]), .prediction(table_preds[3]),
+        .index_out(table_indices[3]),
+        .update_en(update_en & (update_provider == 4)),
+        .update_index(update_index),
+        .update_tag(update_pc[22:13]),
+        .update_taken(update_taken),
+        .update_useful_en(1'b0),
+        .update_useful_inc(1'b0),
+        .allocate_en(1'b0),
+        .alloc_counter(3'b100),
+        .alloc_useful(2'b0)
+    );
+
+    tage_tagged_table table4(
+        .clk(clk), .rst(rst),
+        .pc(pc), .history(history), .history_len(HIST_LEN_4),
+        .hit(table_hits[4]), .prediction(table_preds[4]),
+        .index_out(table_indices[4]),
+        .update_en(update_en & (update_provider == 5)),
+        .update_index(update_index),
+        .update_tag(update_pc[22:13]),
+        .update_taken(update_taken),
+        .update_useful_en(1'b0),
+        .update_useful_inc(1'b0),
+        .allocate_en(1'b0),
+        .alloc_counter(3'b100),
+        .alloc_useful(2'b0)
+    );
+
+    tage_tagged_table table5(
+        .clk(clk), .rst(rst),
+        .pc(pc), .history(history), .history_len(HIST_LEN_5),
+        .hit(table_hits[5]), .prediction(table_preds[5]),
+        .index_out(table_indices[5]),
+        .update_en(update_en & (update_provider == 6)),
+        .update_index(update_index),
+        .update_tag(update_pc[22:13]),
+        .update_taken(update_taken),
+        .update_useful_en(1'b0),
+        .update_useful_inc(1'b0),
+        .allocate_en(1'b0),
+        .alloc_counter(3'b100),
+        .alloc_useful(2'b0)
+    );
+
+    // Select prediction from longest matching history
+    // Priority: table5 > table4 > table3 > table2 > table1 > table0 > base
+    assign provider =
+        table_hits[5] ? 3'd6 :
+        table_hits[4] ? 3'd5 :
+        table_hits[3] ? 3'd4 :
+        table_hits[2] ? 3'd3 :
+        table_hits[1] ? 3'd2 :
+        table_hits[0] ? 3'd1 :
+        3'd0;  // Base predictor
+
+    assign prediction =
+        table_hits[5] ? table_preds[5] :
+        table_hits[4] ? table_preds[4] :
+        table_hits[3] ? table_preds[3] :
+        table_hits[2] ? table_preds[2] :
+        table_hits[1] ? table_preds[1] :
+        table_hits[0] ? table_preds[0] :
+        base_pred;
+
+    assign provider_index =
+        table_hits[5] ? table_indices[5] :
+        table_hits[4] ? table_indices[4] :
+        table_hits[3] ? table_indices[3] :
+        table_hits[2] ? table_indices[2] :
+        table_hits[1] ? table_indices[1] :
+        table_hits[0] ? table_indices[0] :
+        base_index[10:0];
+endmodule

@@ -1,0 +1,54 @@
+// ABOUTME: 64-bit register with write enable and read ports.
+// ABOUTME: Gate count: ~800 gates (64 cells × ~12 gates each + control).
+
+// 64-bit register with single write port and single read port
+module register_64(
+    input [63:0] d,
+    input clk,
+    input we,
+    output [63:0] q
+);
+    // Generate 64 register cells
+    generate for (i = 0; i < 64; i = i + 1) begin
+        reg_cell bit_cell(
+            .d(d[i]),
+            .clk(clk),
+            .we(we),
+            .q(q[i])
+        );
+    end endgenerate
+endmodule
+
+// 64-bit register with 2 read ports and 1 write port
+// Used in the integer register file for 2-operand reads
+module register_64_2r1w(
+    input [63:0] d,
+    input clk,
+    input we,
+    input re0, re1,
+    output [63:0] q0, q1
+);
+    generate for (i = 0; i < 64; i = i + 1) begin
+        reg_cell_2r1w bit_cell(
+            .d(d[i]),
+            .clk(clk),
+            .we(we),
+            .re0(re0),
+            .re1(re1),
+            .q0(q0[i]),
+            .q1(q1[i])
+        );
+    end endgenerate
+endmodule
+
+// 64-bit register that always reads as zero (x0 in RISC-V)
+// Write operations are ignored
+module register_64_zero(
+    input [63:0] d,
+    input clk,
+    input we,
+    output [63:0] q
+);
+    // Output is hardwired to zero
+    assign q = 64'b0;
+endmodule

@@ -1,0 +1,272 @@
+// ABOUTME: Branch Target Buffer (BTB) per spec Section 4.3.1.
+// ABOUTME: 8K entries, 4-way set associative, stores branch targets, ~30K gates.
+
+// BTB entry: stores target address and branch type
+// - valid: entry is valid
+// - tag: partial PC tag (20 bits)
+// - target: branch target address (64 bits)
+// - type: branch type (2 bits: 00=conditional, 01=jump, 10=call, 11=return)
+module btb_entry(
+    input clk,
+    input rst,
+
+    // Read interface
+    output valid,
+    output [19:0] tag,
+    output [63:0] target,
+    output [1:0] branch_type,
+
+    // Write interface
+    input write_en,
+    input [19:0] write_tag,
+    input [63:0] write_target,
+    input [1:0] write_type,
+    input invalidate
+);
+    // Valid bit
+    wire valid_bit;
+    wire next_valid = write_en ? 1'b1 : (invalidate ? 1'b0 : valid_bit);
+    dff valid_ff(.d(next_valid), .clk(clk), .q(valid_bit), .qn());
+    assign valid = valid_bit;
+
+    // Tag (20 bits)
+    wire [19:0] stored_tag;
+    generate for (bit = 0; bit < 20; bit = bit + 1) begin
+        wire d_in = write_en ? write_tag[bit] : stored_tag[bit];
+        dff tag_ff(.d(d_in), .clk(clk), .q(stored_tag[bit]), .qn());
+    end endgenerate
+    assign tag = stored_tag;
+
+    // Target address (64 bits)
+    wire [63:0] stored_target;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d_in = write_en ? write_target[bit] : stored_target[bit];
+        dff target_ff(.d(d_in), .clk(clk), .q(stored_target[bit]), .qn());
+    end endgenerate
+    assign target = stored_target;
+
+    // Branch type (2 bits)
+    wire [1:0] stored_type;
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        wire d_in = write_en ? write_type[bit] : stored_type[bit];
+        dff type_ff(.d(d_in), .clk(clk), .q(stored_type[bit]), .qn());
+    end endgenerate
+    assign branch_type = stored_type;
+endmodule
+
+// BTB set: 4 entries (4-way associative)
+module btb_set(
+    input clk,
+    input rst,
+
+    // Lookup interface
+    input [19:0] lookup_tag,
+    output hit,
+    output [63:0] target,
+    output [1:0] branch_type,
+    output [1:0] hit_way,
+
+    // Update interface
+    input update_en,
+    input [1:0] update_way,
+    input [19:0] update_tag,
+    input [63:0] update_target,
+    input [1:0] update_type,
+
+    // Replacement interface (pseudo-LRU)
+    input alloc_en,
+    output [1:0] alloc_way
+);
+    // 4 entries per set
+    wire valids[3:0];
+    wire [19:0] tags[3:0];
+    wire [63:0] targets[3:0];
+    wire [1:0] types[3:0];
+
+    // Write enables per way
+    wire [3:0] we;
+    assign we[0] = update_en & (update_way == 2'b00) | alloc_en & (alloc_way == 2'b00);
+    assign we[1] = update_en & (update_way == 2'b01) | alloc_en & (alloc_way == 2'b01);
+    assign we[2] = update_en & (update_way == 2'b10) | alloc_en & (alloc_way == 2'b10);
+    assign we[3] = update_en & (update_way == 2'b11) | alloc_en & (alloc_way == 2'b11);
+
+    generate for (way = 0; way < 4; way = way + 1) begin
+        btb_entry entry(
+            .clk(clk),
+            .rst(rst),
+            .valid(valids[way]),
+            .tag(tags[way]),
+            .target(targets[way]),
+            .branch_type(types[way]),
+            .write_en(we[way]),
+            .write_tag(update_tag),
+            .write_target(update_target),
+            .write_type(update_type),
+            .invalidate(1'b0)
+        );
+    end endgenerate
+
+    // Tag comparison
+    wire [3:0] tag_matches;
+    generate for (way = 0; way < 4; way = way + 1) begin
+        assign tag_matches[way] = valids[way] & (tags[way] == lookup_tag);
+    end endgenerate
+
+    assign hit = |tag_matches;
+
+    // Encode which way hit
+    assign hit_way =
+        tag_matches[0] ? 2'b00 :
+        tag_matches[1] ? 2'b01 :
+        tag_matches[2] ? 2'b10 :
+        tag_matches[3] ? 2'b11 :
+        2'b00;
+
+    // Select target from hitting way
+    assign target =
+        tag_matches[0] ? targets[0] :
+        tag_matches[1] ? targets[1] :
+        tag_matches[2] ? targets[2] :
+        tag_matches[3] ? targets[3] :
+        64'b0;
+
+    assign branch_type =
+        tag_matches[0] ? types[0] :
+        tag_matches[1] ? types[1] :
+        tag_matches[2] ? types[2] :
+        tag_matches[3] ? types[3] :
+        2'b00;
+
+    // Pseudo-LRU for replacement (3-bit state)
+    wire [2:0] lru_state;
+    wire [2:0] next_lru;
+
+    // Update LRU on hit
+    // Simplified: round-robin allocation
+    wire [1:0] replace_way;
+
+    // Find first invalid way, or use LRU
+    assign alloc_way =
+        ~valids[0] ? 2'b00 :
+        ~valids[1] ? 2'b01 :
+        ~valids[2] ? 2'b10 :
+        ~valids[3] ? 2'b11 :
+        lru_state[1:0];  // Pseudo-LRU victim
+
+    // LRU state update
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff lru_ff(.d(next_lru[bit]), .clk(clk), .q(lru_state[bit]), .qn());
+    end endgenerate
+
+    assign next_lru = lru_state + (hit | alloc_en);  // Simple counter-based
+endmodule
+
+// Complete BTB: 8K entries, 4-way = 2K sets
+module branch_target_buffer(
+    input clk,
+    input rst,
+
+    // Prediction interface
+    input [63:0] pc,
+    output hit,
+    output [63:0] target,
+    output [1:0] branch_type,
+    output [10:0] set_index_out,
+    output [1:0] way_out,
+
+    // Update interface
+    input update_en,
+    input [63:0] update_pc,
+    input [63:0] update_target,
+    input [1:0] update_type,
+    input [10:0] update_set,
+    input [1:0] update_way
+);
+    parameter NUM_SETS = 2048;  // 2K sets
+    parameter INDEX_BITS = 11;
+    parameter TAG_BITS = 20;
+
+    // Index and tag extraction from PC
+    wire [10:0] set_index = pc[12:2];  // Skip alignment bits
+    wire [19:0] tag = pc[32:13];
+
+    // Update index and tag
+    wire [10:0] upd_set_index = update_pc[12:2];
+    wire [19:0] upd_tag = update_pc[32:13];
+
+    // Decoder for set selection
+    wire [2047:0] pred_set_sel;
+    decoder_11to2048 pred_decoder(
+        .sel(set_index),
+        .en(1'b1),
+        .out(pred_set_sel)
+    );
+
+    wire [2047:0] upd_set_sel;
+    decoder_11to2048 upd_decoder(
+        .sel(update_set),
+        .en(update_en),
+        .out(upd_set_sel)
+    );
+
+    // Instantiate sets
+    wire set_hits[2047:0];
+    wire [63:0] set_targets[2047:0];
+    wire [1:0] set_types[2047:0];
+    wire [1:0] set_hit_ways[2047:0];
+
+    generate for (s = 0; s < NUM_SETS; s = s + 1) begin
+        btb_set set(
+            .clk(clk),
+            .rst(rst),
+            .lookup_tag(pred_set_sel[s] ? tag : upd_tag),
+            .hit(set_hits[s]),
+            .target(set_targets[s]),
+            .branch_type(set_types[s]),
+            .hit_way(set_hit_ways[s]),
+            .update_en(upd_set_sel[s]),
+            .update_way(update_way),
+            .update_tag(upd_tag),
+            .update_target(update_target),
+            .update_type(update_type),
+            .alloc_en(1'b0),
+            .alloc_way()
+        );
+    end endgenerate
+
+    // Select output from accessed set
+    wire [2047:0] selected_hits;
+    generate for (s = 0; s < NUM_SETS; s = s + 1) begin
+        assign selected_hits[s] = set_hits[s] & pred_set_sel[s];
+    end endgenerate
+
+    assign hit = |selected_hits;
+
+    // MUX target from selected set (simplified with OR reduction)
+    wire [63:0] target_parts[2047:0];
+    generate for (s = 0; s < NUM_SETS; s = s + 1) begin
+        generate for (bit = 0; bit < 64; bit = bit + 1) begin
+            assign target_parts[s][bit] = set_targets[s][bit] & pred_set_sel[s];
+        end endgenerate
+    end endgenerate
+
+    // OR reduction for target
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire [2047:0] bit_slice;
+        generate for (s = 0; s < NUM_SETS; s = s + 1) begin
+            assign bit_slice[s] = target_parts[s][bit];
+        end endgenerate
+        assign target[bit] = |bit_slice;
+    end endgenerate
+
+    // Similarly for branch_type
+    wire [1:0] type_parts[2047:0];
+    generate for (s = 0; s < NUM_SETS; s = s + 1) begin
+        assign type_parts[s] = pred_set_sel[s] ? set_types[s] : 2'b0;
+    end endgenerate
+
+    assign branch_type = type_parts[set_index];  // Direct index for simplicity
+
+    assign set_index_out = set_index;
+    assign way_out = set_hit_ways[set_index];
+endmodule

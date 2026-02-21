@@ -1,0 +1,275 @@
+// ABOUTME: L3 Unified Cache MSHR per spec Section 5.3.
+// ABOUTME: 64 entries for tracking outstanding misses to DRAM, ~100K gates.
+
+// L3 MSHR entry
+module l3_mshr_entry(
+    input clk,
+    input rst,
+
+    output valid,
+    output [1:0] state,        // 00=Free, 01=Pending, 10=Filling, 11=Complete
+    output [63:0] addr,
+    output [11:0] set_idx,
+    output [3:0] way,
+    output [4:0] l2_mshr_idx,  // Original L2 MSHR for response routing
+
+    input allocate,
+    input [63:0] alloc_addr,
+    input [11:0] alloc_set,
+    input [3:0] alloc_way,
+    input [4:0] alloc_l2_mshr,
+
+    input start_fill,
+    input fill_complete,
+    input deallocate
+);
+    wire [1:0] state_reg;
+    wire [1:0] next_state = deallocate ? 2'b00 :
+                           fill_complete ? 2'b11 :
+                           start_fill ? 2'b10 :
+                           allocate ? 2'b01 :
+                           state_reg;
+
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        dff state_ff(.d(next_state[bit]), .clk(clk), .q(state_reg[bit]), .qn());
+    end endgenerate
+
+    assign state = state_reg;
+    assign valid = (state_reg != 2'b00);
+
+    wire [63:0] addr_reg;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d = allocate ? alloc_addr[bit] : addr_reg[bit];
+        dff addr_ff(.d(d), .clk(clk), .q(addr_reg[bit]), .qn());
+    end endgenerate
+    assign addr = addr_reg;
+
+    wire [11:0] set_reg;
+    generate for (bit = 0; bit < 12; bit = bit + 1) begin
+        wire d = allocate ? alloc_set[bit] : set_reg[bit];
+        dff set_ff(.d(d), .clk(clk), .q(set_reg[bit]), .qn());
+    end endgenerate
+    assign set_idx = set_reg;
+
+    wire [3:0] way_reg;
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        wire d = allocate ? alloc_way[bit] : way_reg[bit];
+        dff way_ff(.d(d), .clk(clk), .q(way_reg[bit]), .qn());
+    end endgenerate
+    assign way = way_reg;
+
+    wire [4:0] l2_mshr_reg;
+    generate for (bit = 0; bit < 5; bit = bit + 1) begin
+        wire d = allocate ? alloc_l2_mshr[bit] : l2_mshr_reg[bit];
+        dff l2m_ff(.d(d), .clk(clk), .q(l2_mshr_reg[bit]), .qn());
+    end endgenerate
+    assign l2_mshr_idx = l2_mshr_reg;
+endmodule
+
+// Complete L3 MSHR (64 entries)
+module l3_mshr(
+    input clk,
+    input rst,
+
+    // Miss request
+    input miss_valid,
+    input [63:0] miss_addr,
+    input [11:0] miss_set,
+    input [3:0] miss_way,
+    input [4:0] miss_l2_mshr,
+
+    // Allocation result
+    output miss_accepted,
+    output miss_merged,
+    output [5:0] miss_mshr_idx,
+    output mshr_full,
+
+    // DRAM request interface
+    output dram_req_valid,
+    output [63:0] dram_req_addr,
+    output [5:0] dram_req_mshr_idx,
+
+    // DRAM response interface
+    input dram_resp_valid,
+    input [5:0] dram_resp_mshr_idx,
+    input dram_resp_start,
+    input dram_resp_complete,
+
+    // Fill complete
+    input fill_write_complete,
+    input [5:0] fill_mshr_idx,
+
+    // Entry state (for L2 response routing)
+    output [63:0] entry_valid,
+    output [4:0] entry_l2_mshr[63:0],
+
+    input flush
+);
+    wire [63:0] valid_bits;
+    wire [1:0] states[63:0];
+    wire [63:0] addrs[63:0];
+    wire [11:0] sets[63:0];
+    wire [3:0] ways[63:0];
+    wire [4:0] l2_mshrs[63:0];
+
+    // CAM lookup for address matching (merge detection)
+    wire [63:0] addr_match;
+    generate for (i = 0; i < 64; i = i + 1) begin
+        assign addr_match[i] = valid_bits[i] & (addrs[i][63:6] == miss_addr[63:6]);
+    end endgenerate
+
+    wire cam_hit = |addr_match;
+
+    // Priority encoder for CAM hit
+    wire [5:0] cam_idx;
+    assign cam_idx = addr_match[0] ? 6'd0 : addr_match[1] ? 6'd1 :
+                    addr_match[2] ? 6'd2 : addr_match[3] ? 6'd3 :
+                    addr_match[4] ? 6'd4 : addr_match[5] ? 6'd5 :
+                    addr_match[6] ? 6'd6 : addr_match[7] ? 6'd7 :
+                    addr_match[8] ? 6'd8 : addr_match[9] ? 6'd9 :
+                    addr_match[10] ? 6'd10 : addr_match[11] ? 6'd11 :
+                    addr_match[12] ? 6'd12 : addr_match[13] ? 6'd13 :
+                    addr_match[14] ? 6'd14 : addr_match[15] ? 6'd15 :
+                    addr_match[16] ? 6'd16 : addr_match[17] ? 6'd17 :
+                    addr_match[18] ? 6'd18 : addr_match[19] ? 6'd19 :
+                    addr_match[20] ? 6'd20 : addr_match[21] ? 6'd21 :
+                    addr_match[22] ? 6'd22 : addr_match[23] ? 6'd23 :
+                    addr_match[24] ? 6'd24 : addr_match[25] ? 6'd25 :
+                    addr_match[26] ? 6'd26 : addr_match[27] ? 6'd27 :
+                    addr_match[28] ? 6'd28 : addr_match[29] ? 6'd29 :
+                    addr_match[30] ? 6'd30 : addr_match[31] ? 6'd31 :
+                    addr_match[32] ? 6'd32 : addr_match[33] ? 6'd33 :
+                    addr_match[34] ? 6'd34 : addr_match[35] ? 6'd35 :
+                    addr_match[36] ? 6'd36 : addr_match[37] ? 6'd37 :
+                    addr_match[38] ? 6'd38 : addr_match[39] ? 6'd39 :
+                    addr_match[40] ? 6'd40 : addr_match[41] ? 6'd41 :
+                    addr_match[42] ? 6'd42 : addr_match[43] ? 6'd43 :
+                    addr_match[44] ? 6'd44 : addr_match[45] ? 6'd45 :
+                    addr_match[46] ? 6'd46 : addr_match[47] ? 6'd47 :
+                    addr_match[48] ? 6'd48 : addr_match[49] ? 6'd49 :
+                    addr_match[50] ? 6'd50 : addr_match[51] ? 6'd51 :
+                    addr_match[52] ? 6'd52 : addr_match[53] ? 6'd53 :
+                    addr_match[54] ? 6'd54 : addr_match[55] ? 6'd55 :
+                    addr_match[56] ? 6'd56 : addr_match[57] ? 6'd57 :
+                    addr_match[58] ? 6'd58 : addr_match[59] ? 6'd59 :
+                    addr_match[60] ? 6'd60 : addr_match[61] ? 6'd61 :
+                    addr_match[62] ? 6'd62 : 6'd63;
+
+    // Free entry finder
+    wire has_free = ~(&valid_bits);
+    wire [5:0] free_idx;
+    assign free_idx = ~valid_bits[0] ? 6'd0 : ~valid_bits[1] ? 6'd1 :
+                     ~valid_bits[2] ? 6'd2 : ~valid_bits[3] ? 6'd3 :
+                     ~valid_bits[4] ? 6'd4 : ~valid_bits[5] ? 6'd5 :
+                     ~valid_bits[6] ? 6'd6 : ~valid_bits[7] ? 6'd7 :
+                     ~valid_bits[8] ? 6'd8 : ~valid_bits[9] ? 6'd9 :
+                     ~valid_bits[10] ? 6'd10 : ~valid_bits[11] ? 6'd11 :
+                     ~valid_bits[12] ? 6'd12 : ~valid_bits[13] ? 6'd13 :
+                     ~valid_bits[14] ? 6'd14 : ~valid_bits[15] ? 6'd15 :
+                     ~valid_bits[16] ? 6'd16 : ~valid_bits[17] ? 6'd17 :
+                     ~valid_bits[18] ? 6'd18 : ~valid_bits[19] ? 6'd19 :
+                     ~valid_bits[20] ? 6'd20 : ~valid_bits[21] ? 6'd21 :
+                     ~valid_bits[22] ? 6'd22 : ~valid_bits[23] ? 6'd23 :
+                     ~valid_bits[24] ? 6'd24 : ~valid_bits[25] ? 6'd25 :
+                     ~valid_bits[26] ? 6'd26 : ~valid_bits[27] ? 6'd27 :
+                     ~valid_bits[28] ? 6'd28 : ~valid_bits[29] ? 6'd29 :
+                     ~valid_bits[30] ? 6'd30 : ~valid_bits[31] ? 6'd31 :
+                     ~valid_bits[32] ? 6'd32 : ~valid_bits[33] ? 6'd33 :
+                     ~valid_bits[34] ? 6'd34 : ~valid_bits[35] ? 6'd35 :
+                     ~valid_bits[36] ? 6'd36 : ~valid_bits[37] ? 6'd37 :
+                     ~valid_bits[38] ? 6'd38 : ~valid_bits[39] ? 6'd39 :
+                     ~valid_bits[40] ? 6'd40 : ~valid_bits[41] ? 6'd41 :
+                     ~valid_bits[42] ? 6'd42 : ~valid_bits[43] ? 6'd43 :
+                     ~valid_bits[44] ? 6'd44 : ~valid_bits[45] ? 6'd45 :
+                     ~valid_bits[46] ? 6'd46 : ~valid_bits[47] ? 6'd47 :
+                     ~valid_bits[48] ? 6'd48 : ~valid_bits[49] ? 6'd49 :
+                     ~valid_bits[50] ? 6'd50 : ~valid_bits[51] ? 6'd51 :
+                     ~valid_bits[52] ? 6'd52 : ~valid_bits[53] ? 6'd53 :
+                     ~valid_bits[54] ? 6'd54 : ~valid_bits[55] ? 6'd55 :
+                     ~valid_bits[56] ? 6'd56 : ~valid_bits[57] ? 6'd57 :
+                     ~valid_bits[58] ? 6'd58 : ~valid_bits[59] ? 6'd59 :
+                     ~valid_bits[60] ? 6'd60 : ~valid_bits[61] ? 6'd61 :
+                     ~valid_bits[62] ? 6'd62 : 6'd63;
+
+    wire do_allocate = miss_valid & ~cam_hit & has_free;
+    wire do_merge = miss_valid & cam_hit;
+
+    assign miss_accepted = do_allocate;
+    assign miss_merged = do_merge;
+    assign miss_mshr_idx = do_allocate ? free_idx : cam_idx;
+    assign mshr_full = ~has_free & ~cam_hit;
+
+    // Entry instantiation
+    generate for (i = 0; i < 64; i = i + 1) begin
+        wire entry_alloc = do_allocate & (free_idx == i);
+        wire entry_start = dram_resp_valid & dram_resp_start & (dram_resp_mshr_idx == i);
+        wire entry_complete = dram_resp_valid & dram_resp_complete & (dram_resp_mshr_idx == i);
+        wire entry_dealloc = fill_write_complete & (fill_mshr_idx == i);
+
+        l3_mshr_entry entry(
+            .clk(clk),
+            .rst(rst | flush),
+            .valid(valid_bits[i]),
+            .state(states[i]),
+            .addr(addrs[i]),
+            .set_idx(sets[i]),
+            .way(ways[i]),
+            .l2_mshr_idx(l2_mshrs[i]),
+            .allocate(entry_alloc),
+            .alloc_addr(miss_addr),
+            .alloc_set(miss_set),
+            .alloc_way(miss_way),
+            .alloc_l2_mshr(miss_l2_mshr),
+            .start_fill(entry_start),
+            .fill_complete(entry_complete),
+            .deallocate(entry_dealloc)
+        );
+
+        assign entry_valid[i] = valid_bits[i];
+        assign entry_l2_mshr[i] = l2_mshrs[i];
+    end endgenerate
+
+    // DRAM request generation (select oldest pending entry)
+    wire [63:0] pending_mask;
+    generate for (i = 0; i < 64; i = i + 1) begin
+        assign pending_mask[i] = valid_bits[i] & (states[i] == 2'b01);
+    end endgenerate
+
+    wire [5:0] req_idx;
+    assign req_idx = pending_mask[0] ? 6'd0 : pending_mask[1] ? 6'd1 :
+                    pending_mask[2] ? 6'd2 : pending_mask[3] ? 6'd3 :
+                    pending_mask[4] ? 6'd4 : pending_mask[5] ? 6'd5 :
+                    pending_mask[6] ? 6'd6 : pending_mask[7] ? 6'd7 :
+                    pending_mask[8] ? 6'd8 : pending_mask[9] ? 6'd9 :
+                    pending_mask[10] ? 6'd10 : pending_mask[11] ? 6'd11 :
+                    pending_mask[12] ? 6'd12 : pending_mask[13] ? 6'd13 :
+                    pending_mask[14] ? 6'd14 : pending_mask[15] ? 6'd15 :
+                    pending_mask[16] ? 6'd16 : pending_mask[17] ? 6'd17 :
+                    pending_mask[18] ? 6'd18 : pending_mask[19] ? 6'd19 :
+                    pending_mask[20] ? 6'd20 : pending_mask[21] ? 6'd21 :
+                    pending_mask[22] ? 6'd22 : pending_mask[23] ? 6'd23 :
+                    pending_mask[24] ? 6'd24 : pending_mask[25] ? 6'd25 :
+                    pending_mask[26] ? 6'd26 : pending_mask[27] ? 6'd27 :
+                    pending_mask[28] ? 6'd28 : pending_mask[29] ? 6'd29 :
+                    pending_mask[30] ? 6'd30 : pending_mask[31] ? 6'd31 :
+                    pending_mask[32] ? 6'd32 : pending_mask[33] ? 6'd33 :
+                    pending_mask[34] ? 6'd34 : pending_mask[35] ? 6'd35 :
+                    pending_mask[36] ? 6'd36 : pending_mask[37] ? 6'd37 :
+                    pending_mask[38] ? 6'd38 : pending_mask[39] ? 6'd39 :
+                    pending_mask[40] ? 6'd40 : pending_mask[41] ? 6'd41 :
+                    pending_mask[42] ? 6'd42 : pending_mask[43] ? 6'd43 :
+                    pending_mask[44] ? 6'd44 : pending_mask[45] ? 6'd45 :
+                    pending_mask[46] ? 6'd46 : pending_mask[47] ? 6'd47 :
+                    pending_mask[48] ? 6'd48 : pending_mask[49] ? 6'd49 :
+                    pending_mask[50] ? 6'd50 : pending_mask[51] ? 6'd51 :
+                    pending_mask[52] ? 6'd52 : pending_mask[53] ? 6'd53 :
+                    pending_mask[54] ? 6'd54 : pending_mask[55] ? 6'd55 :
+                    pending_mask[56] ? 6'd56 : pending_mask[57] ? 6'd57 :
+                    pending_mask[58] ? 6'd58 : pending_mask[59] ? 6'd59 :
+                    pending_mask[60] ? 6'd60 : pending_mask[61] ? 6'd61 :
+                    pending_mask[62] ? 6'd62 : 6'd63;
+
+    assign dram_req_valid = |pending_mask;
+    assign dram_req_addr = addrs[req_idx];
+    assign dram_req_mshr_idx = req_idx;
+endmodule

@@ -1,0 +1,131 @@
+// ABOUTME: L2 Cache request arbiter per spec Section 5.3.
+// ABOUTME: Round-robin arbitration between L1I and L1D requests, ~5K gates.
+
+// Request priority tracker (round-robin)
+module l2_arb_priority(
+    input clk,
+    input rst,
+    input grant_l1i,
+    input grant_l1d,
+    output l1i_priority  // 1 = L1I has priority, 0 = L1D has priority
+);
+    wire priority_reg;
+
+    // Toggle on grant
+    wire next_priority = grant_l1i ? 1'b0 :  // After L1I grant, L1D gets priority
+                        grant_l1d ? 1'b1 :   // After L1D grant, L1I gets priority
+                        priority_reg;
+
+    dff prio_ff(.d(next_priority), .clk(clk), .q(priority_reg), .qn());
+    assign l1i_priority = priority_reg;
+endmodule
+
+// Complete L2 arbiter
+module l2_arbiter(
+    input clk,
+    input rst,
+
+    // L1I request interface
+    input l1i_req_valid,
+    input [63:0] l1i_req_addr,
+    input [2:0] l1i_req_mshr,
+    output l1i_req_grant,
+
+    // L1D request interface
+    input l1d_req_valid,
+    input [63:0] l1d_req_addr,
+    input l1d_req_is_store,
+    input [3:0] l1d_req_mshr,
+    output l1d_req_grant,
+
+    // Unified output to L2 cache
+    output req_valid,
+    output [63:0] req_addr,
+    output [1:0] req_source,    // 00=L1I, 01=L1D load, 10=L1D store
+    output [3:0] req_l1_mshr,   // Original L1 MSHR (padded for L1I)
+
+    // Back-pressure from L2
+    input l2_busy
+);
+    // Priority tracker
+    wire l1i_priority;
+    wire grant_l1i = l1i_req_valid & l1i_req_grant;
+    wire grant_l1d = l1d_req_valid & l1d_req_grant;
+
+    l2_arb_priority prio(
+        .clk(clk),
+        .rst(rst),
+        .grant_l1i(grant_l1i),
+        .grant_l1d(grant_l1d),
+        .l1i_priority(l1i_priority)
+    );
+
+    // Arbitration logic
+    // Both requesting: use priority
+    // One requesting: grant that one
+    // None requesting: no grant
+
+    wire both_req = l1i_req_valid & l1d_req_valid;
+    wire select_l1i = ~l2_busy & (l1i_req_valid & (~l1d_req_valid | l1i_priority));
+    wire select_l1d = ~l2_busy & (l1d_req_valid & (~l1i_req_valid | ~l1i_priority));
+
+    assign l1i_req_grant = select_l1i;
+    assign l1d_req_grant = select_l1d;
+
+    // Output mux
+    assign req_valid = select_l1i | select_l1d;
+    assign req_addr = select_l1i ? l1i_req_addr : l1d_req_addr;
+    assign req_source = select_l1i ? 2'b00 :  // L1I
+                       (l1d_req_is_store ? 2'b10 : 2'b01);  // L1D store or load
+    assign req_l1_mshr = select_l1i ? {1'b0, l1i_req_mshr} : l1d_req_mshr;
+endmodule
+
+// Response demultiplexer (routes L2 responses back to L1I or L1D)
+module l2_resp_demux(
+    input clk,
+    input rst,
+
+    // L2 response input
+    input resp_valid,
+    input [511:0] resp_data,
+    input [2:0] resp_chunk,
+    input [1:0] resp_source,   // 00=L1I, 01/10=L1D
+    input [3:0] resp_l1_mshr,
+
+    // L1I response output
+    output l1i_resp_valid,
+    output [63:0] l1i_resp_data,
+    output [2:0] l1i_resp_chunk,
+    output [2:0] l1i_resp_mshr,
+
+    // L1D response output
+    output l1d_resp_valid,
+    output [63:0] l1d_resp_data,
+    output [2:0] l1d_resp_chunk,
+    output [3:0] l1d_resp_mshr
+);
+    // Route based on source
+    wire is_l1i = (resp_source == 2'b00);
+    wire is_l1d = (resp_source == 2'b01) | (resp_source == 2'b10);
+
+    assign l1i_resp_valid = resp_valid & is_l1i;
+    assign l1d_resp_valid = resp_valid & is_l1d;
+
+    // Extract 64-bit chunk from 512-bit line
+    wire [63:0] chunk_data = (resp_chunk == 3'd0) ? resp_data[63:0] :
+                            (resp_chunk == 3'd1) ? resp_data[127:64] :
+                            (resp_chunk == 3'd2) ? resp_data[191:128] :
+                            (resp_chunk == 3'd3) ? resp_data[255:192] :
+                            (resp_chunk == 3'd4) ? resp_data[319:256] :
+                            (resp_chunk == 3'd5) ? resp_data[383:320] :
+                            (resp_chunk == 3'd6) ? resp_data[447:384] :
+                            resp_data[511:448];
+
+    assign l1i_resp_data = chunk_data;
+    assign l1i_resp_chunk = resp_chunk;
+    assign l1i_resp_mshr = resp_l1_mshr[2:0];
+
+    assign l1d_resp_data = chunk_data;
+    assign l1d_resp_chunk = resp_chunk;
+    assign l1d_resp_mshr = resp_l1_mshr;
+endmodule

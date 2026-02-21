@@ -1,0 +1,306 @@
+// ABOUTME: L1 Data Cache write buffer per spec Section 5.2.
+// ABOUTME: 8 entries for store coalescing, FIFO ordering, ~20K gates.
+
+// Single write buffer entry
+module l1d_wb_entry(
+    input clk,
+    input rst,
+
+    // Entry state
+    output valid,
+    output [63:0] addr,         // Line-aligned address
+    output [511:0] data,        // Full cache line
+    output [63:0] byte_valid,   // Which bytes are valid
+    output ready,               // Ready to commit to cache
+    output thread_id,
+
+    // Allocate
+    input allocate,
+    input [63:0] alloc_addr,
+    input [63:0] alloc_data,    // Store data (up to 8 bytes)
+    input [5:0] alloc_offset,
+    input [2:0] alloc_size,
+    input alloc_thread,
+
+    // Coalesce (merge with existing entry)
+    input coalesce,
+    input [63:0] coal_data,
+    input [5:0] coal_offset,
+    input [2:0] coal_size,
+
+    // Mark ready
+    input set_ready,
+
+    // Commit (deallocate after cache write)
+    input commit
+);
+    // Valid bit
+    wire valid_reg;
+    wire next_valid = commit ? 1'b0 : (allocate ? 1'b1 : valid_reg);
+    dff valid_ff(.d(next_valid), .clk(clk), .q(valid_reg), .qn());
+    assign valid = valid_reg;
+
+    // Address (64 bits, line aligned)
+    wire [63:0] addr_reg;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d = allocate ? alloc_addr[bit] : addr_reg[bit];
+        dff addr_ff(.d(d), .clk(clk), .q(addr_reg[bit]), .qn());
+    end endgenerate
+    assign addr = addr_reg;
+
+    // Thread ID
+    wire thread_reg;
+    wire d_thread = allocate ? alloc_thread : thread_reg;
+    dff thread_ff(.d(d_thread), .clk(clk), .q(thread_reg), .qn());
+    assign thread_id = thread_reg;
+
+    // Ready bit
+    wire ready_reg;
+    wire next_ready = commit ? 1'b0 : (set_ready ? 1'b1 : (allocate ? 1'b0 : ready_reg));
+    dff ready_ff(.d(next_ready), .clk(clk), .q(ready_reg), .qn());
+    assign ready = ready_reg;
+
+    // Generate byte valid mask from size and offset
+    wire [7:0] size_mask = (alloc_size == 3'b000) ? 8'b00000001 :
+                          (alloc_size == 3'b001) ? 8'b00000011 :
+                          (alloc_size == 3'b010) ? 8'b00001111 :
+                          8'b11111111;
+    wire [63:0] alloc_byte_mask = {56'b0, size_mask} << alloc_offset;
+
+    wire [7:0] coal_size_mask = (coal_size == 3'b000) ? 8'b00000001 :
+                               (coal_size == 3'b001) ? 8'b00000011 :
+                               (coal_size == 3'b010) ? 8'b00001111 :
+                               8'b11111111;
+    wire [63:0] coal_byte_mask = {56'b0, coal_size_mask} << coal_offset;
+
+    // Byte valid tracking
+    wire [63:0] byte_valid_reg;
+    wire [63:0] next_byte_valid = allocate ? alloc_byte_mask :
+                                 coalesce ? (byte_valid_reg | coal_byte_mask) :
+                                 byte_valid_reg;
+
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        dff bv_ff(.d(next_byte_valid[bit]), .clk(clk), .q(byte_valid_reg[bit]), .qn());
+    end endgenerate
+    assign byte_valid = byte_valid_reg;
+
+    // Data storage (512 bits)
+    // Data is stored expanded to cache line, byte_valid indicates which bytes are meaningful
+    wire [511:0] data_reg;
+
+    // Expand store data to line position
+    wire [511:0] alloc_data_expanded = {8{alloc_data}};  // Replicate across line
+    wire [511:0] coal_data_expanded = {8{coal_data}};
+
+    generate for (byte_idx = 0; byte_idx < 64; byte_idx = byte_idx + 1) begin
+        generate for (bit = 0; bit < 8; bit = bit + 1) begin
+            wire idx = byte_idx * 8 + bit;
+            wire d = allocate ? (alloc_byte_mask[byte_idx] ? alloc_data_expanded[idx] : 1'b0) :
+                    coalesce ? (coal_byte_mask[byte_idx] ? coal_data_expanded[idx] : data_reg[idx]) :
+                    data_reg[idx];
+            dff data_ff(.d(d), .clk(clk), .q(data_reg[idx]), .qn());
+        end endgenerate
+    end endgenerate
+    assign data = data_reg;
+endmodule
+
+// Write buffer CAM for address matching
+module l1d_wb_cam(
+    input [63:0] lookup_addr,
+    input [7:0] entry_valid,
+    input [63:0] entry_addr[7:0],
+
+    output hit,
+    output [2:0] hit_idx
+);
+    wire [7:0] addr_match;
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign addr_match[i] = entry_valid[i] &
+                              (entry_addr[i][63:6] == lookup_addr[63:6]);
+    end endgenerate
+
+    assign hit = |addr_match;
+    assign hit_idx = addr_match[0] ? 3'd0 : addr_match[1] ? 3'd1 :
+                    addr_match[2] ? 3'd2 : addr_match[3] ? 3'd3 :
+                    addr_match[4] ? 3'd4 : addr_match[5] ? 3'd5 :
+                    addr_match[6] ? 3'd6 : addr_match[7] ? 3'd7 : 3'd0;
+endmodule
+
+// Complete write buffer (8 entries, FIFO)
+module l1d_write_buffer(
+    input clk,
+    input rst,
+
+    // Store input
+    input store_valid,
+    input [63:0] store_addr,
+    input [63:0] store_data,
+    input [5:0] store_offset,
+    input [2:0] store_size,
+    input store_thread,
+
+    // Store accept
+    output store_accepted,
+    output store_coalesced,
+    output [2:0] store_entry,
+
+    // Buffer full
+    output buffer_full,
+
+    // Store retirement (mark ready to commit)
+    input retire_valid,
+    input [2:0] retire_entry,
+
+    // Cache write interface
+    output cache_write_valid,
+    output [63:0] cache_write_addr,
+    output [511:0] cache_write_data,
+    output [63:0] cache_write_byte_mask,
+
+    // Cache write complete
+    input cache_write_done,
+
+    // Forwarding interface (for loads checking WB)
+    input [1:0] fwd_valid,
+    input [63:0] fwd_addr[1:0],
+    input [5:0] fwd_offset[1:0],
+    input [2:0] fwd_size[1:0],
+
+    output [1:0] fwd_hit,
+    output [1:0] fwd_full_hit,   // All bytes available
+    output [63:0] fwd_data[1:0],
+
+    // Flush
+    input flush,
+    input flush_thread
+);
+    // Entry storage
+    wire [7:0] entry_valid;
+    wire [63:0] entry_addr[7:0];
+    wire [511:0] entry_data[7:0];
+    wire [63:0] entry_byte_valid[7:0];
+    wire [7:0] entry_ready;
+    wire [7:0] entry_thread;
+
+    // Head/tail pointers for FIFO
+    wire [2:0] head_ptr;
+    wire [2:0] tail_ptr;
+
+    // Pointer update
+    wire head_inc = cache_write_done;
+    wire tail_inc = store_accepted & ~store_coalesced;
+
+    wire [2:0] next_head = head_inc ? (head_ptr + 3'd1) : head_ptr;
+    wire [2:0] next_tail = tail_inc ? (tail_ptr + 3'd1) : tail_ptr;
+
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff head_ff(.d(next_head[bit]), .clk(clk), .q(head_ptr[bit]), .qn());
+        dff tail_ff(.d(next_tail[bit]), .clk(clk), .q(tail_ptr[bit]), .qn());
+    end endgenerate
+
+    // Count entries
+    wire [3:0] entry_count = {1'b0, tail_ptr} - {1'b0, head_ptr};
+    assign buffer_full = (entry_count >= 4'd7);
+
+    // CAM lookup for coalescing
+    wire cam_hit;
+    wire [2:0] cam_idx;
+
+    l1d_wb_cam cam(
+        .lookup_addr(store_addr),
+        .entry_valid(entry_valid),
+        .entry_addr(entry_addr),
+        .hit(cam_hit),
+        .hit_idx(cam_idx)
+    );
+
+    // Allocation logic
+    wire can_alloc = ~buffer_full;
+    wire do_coalesce = store_valid & cam_hit;
+    wire do_alloc = store_valid & ~cam_hit & can_alloc;
+
+    assign store_accepted = do_alloc | do_coalesce;
+    assign store_coalesced = do_coalesce;
+    assign store_entry = do_coalesce ? cam_idx : tail_ptr;
+
+    // Entry instantiation
+    generate for (i = 0; i < 8; i = i + 1) begin
+        wire entry_alloc = do_alloc & (tail_ptr == i);
+        wire entry_coal = do_coalesce & (cam_idx == i);
+        wire entry_retire = retire_valid & (retire_entry == i);
+        wire entry_commit = cache_write_done & (head_ptr == i);
+        wire entry_flush = flush & (entry_thread[i] == flush_thread);
+
+        l1d_wb_entry entry(
+            .clk(clk),
+            .rst(rst | entry_flush),
+            .valid(entry_valid[i]),
+            .addr(entry_addr[i]),
+            .data(entry_data[i]),
+            .byte_valid(entry_byte_valid[i]),
+            .ready(entry_ready[i]),
+            .thread_id(entry_thread[i]),
+            .allocate(entry_alloc),
+            .alloc_addr({store_addr[63:6], 6'b0}),
+            .alloc_data(store_data),
+            .alloc_offset(store_offset),
+            .alloc_size(store_size),
+            .alloc_thread(store_thread),
+            .coalesce(entry_coal),
+            .coal_data(store_data),
+            .coal_offset(store_offset),
+            .coal_size(store_size),
+            .set_ready(entry_retire),
+            .commit(entry_commit)
+        );
+    end endgenerate
+
+    // Cache write from head (oldest ready entry)
+    wire head_ready = entry_valid[head_ptr] & entry_ready[head_ptr];
+
+    assign cache_write_valid = head_ready;
+    assign cache_write_addr = entry_addr[head_ptr];
+    assign cache_write_data = entry_data[head_ptr];
+    assign cache_write_byte_mask = entry_byte_valid[head_ptr];
+
+    // Forwarding logic for two load ports
+    generate for (p = 0; p < 2; p = p + 1) begin
+        // CAM lookup for forwarding
+        wire fwd_cam_hit;
+        wire [2:0] fwd_cam_idx;
+
+        l1d_wb_cam fwd_cam(
+            .lookup_addr(fwd_addr[p]),
+            .entry_valid(entry_valid),
+            .entry_addr(entry_addr),
+            .hit(fwd_cam_hit),
+            .hit_idx(fwd_cam_idx)
+        );
+
+        // Check if all requested bytes are available
+        wire [7:0] req_size_mask = (fwd_size[p] == 3'b000) ? 8'b00000001 :
+                                  (fwd_size[p] == 3'b001) ? 8'b00000011 :
+                                  (fwd_size[p] == 3'b010) ? 8'b00001111 :
+                                  8'b11111111;
+        wire [63:0] req_byte_mask = {56'b0, req_size_mask} << fwd_offset[p];
+
+        wire [63:0] available_bytes = entry_byte_valid[fwd_cam_idx];
+        wire all_bytes_available = ((req_byte_mask & available_bytes) == req_byte_mask);
+
+        assign fwd_hit[p] = fwd_valid[p] & fwd_cam_hit;
+        assign fwd_full_hit[p] = fwd_valid[p] & fwd_cam_hit & all_bytes_available;
+
+        // Extract data from matched entry
+        wire [511:0] matched_data = entry_data[fwd_cam_idx];
+        wire [63:0] shifted_data = (fwd_offset[p][5:3] == 3'd0) ? matched_data[63:0] :
+                                  (fwd_offset[p][5:3] == 3'd1) ? matched_data[127:64] :
+                                  (fwd_offset[p][5:3] == 3'd2) ? matched_data[191:128] :
+                                  (fwd_offset[p][5:3] == 3'd3) ? matched_data[255:192] :
+                                  (fwd_offset[p][5:3] == 3'd4) ? matched_data[319:256] :
+                                  (fwd_offset[p][5:3] == 3'd5) ? matched_data[383:320] :
+                                  (fwd_offset[p][5:3] == 3'd6) ? matched_data[447:384] :
+                                  matched_data[511:448];
+
+        assign fwd_data[p] = shifted_data >> {fwd_offset[p][2:0], 3'b0};
+    end endgenerate
+endmodule

@@ -1,0 +1,230 @@
+// ABOUTME: L1 Instruction Cache data array per spec Section 5.1.
+// ABOUTME: 128 sets × 8 ways × 64 bytes, 32 bytes/cycle fetch bandwidth, ~120K gates.
+
+// Single 64-byte cache line storage (8 × 64-bit words)
+module l1i_data_line(
+    input clk,
+    input rst,
+
+    // Read interface
+    input read_en,
+    output [511:0] data_out,  // Full 64-byte line
+
+    // Write interface (for fills)
+    input write_en,
+    input [511:0] data_in
+);
+    // 512 bits of storage
+    wire [511:0] data_reg;
+
+    generate for (bit = 0; bit < 512; bit = bit + 1) begin
+        wire d_in = write_en ? data_in[bit] : data_reg[bit];
+        dff data_ff(.d(d_in), .clk(clk), .q(data_reg[bit]), .qn());
+    end endgenerate
+
+    assign data_out = data_reg;
+endmodule
+
+// Single set with 8 ways of data
+module l1i_data_set(
+    input clk,
+    input rst,
+
+    // Read interface
+    input read_en,
+    input [2:0] read_way,
+    output [511:0] data_out,
+
+    // Write interface
+    input write_en,
+    input [2:0] write_way,
+    input [511:0] data_in
+);
+    // Instantiate 8 ways
+    wire [511:0] way_data[7:0];
+
+    generate for (w = 0; w < 8; w = w + 1) begin
+        wire way_write = write_en & (write_way == w);
+
+        l1i_data_line line(
+            .clk(clk),
+            .rst(rst),
+            .read_en(read_en & (read_way == w)),
+            .data_out(way_data[w]),
+            .write_en(way_write),
+            .data_in(data_in)
+        );
+    end endgenerate
+
+    // Mux output based on selected way
+    assign data_out = (read_way == 3'd0) ? way_data[0] :
+                     (read_way == 3'd1) ? way_data[1] :
+                     (read_way == 3'd2) ? way_data[2] :
+                     (read_way == 3'd3) ? way_data[3] :
+                     (read_way == 3'd4) ? way_data[4] :
+                     (read_way == 3'd5) ? way_data[5] :
+                     (read_way == 3'd6) ? way_data[6] :
+                     way_data[7];
+endmodule
+
+// Fetch data selector - extracts 32 bytes starting at offset
+module l1i_fetch_selector(
+    input [511:0] line_data,
+    input [5:0] offset,  // Byte offset within line (aligned to 4 bytes)
+    output [255:0] fetch_data  // 32 bytes = 8 instructions
+);
+    // Cache line is 64 bytes, fetch is 32 bytes
+    // Starting offset can be 0 or 32 (we fetch aligned 32-byte chunks)
+    wire upper_half = offset[5];
+
+    assign fetch_data = upper_half ? line_data[511:256] : line_data[255:0];
+endmodule
+
+// Complete L1I data array (128 sets × 8 ways × 64 bytes)
+module l1i_data_array(
+    input clk,
+    input rst,
+
+    // Read interface (pipelined - input cycle N, output cycle N+1)
+    input read_valid,
+    input [6:0] read_set_idx,
+    input [2:0] read_way,
+    input [5:0] read_offset,  // Offset for fetch alignment
+    output reg [255:0] read_data,  // 32 bytes of instruction data
+    output reg read_data_valid,
+
+    // Fill interface (write full 64-byte line)
+    input fill_en,
+    input [6:0] fill_set_idx,
+    input [2:0] fill_way,
+    input [511:0] fill_data
+);
+    // Per-set storage
+    wire [511:0] set_data_out[127:0];
+
+    generate for (s = 0; s < 128; s = s + 1) begin
+        wire set_read = read_valid & (read_set_idx == s);
+        wire set_fill = fill_en & (fill_set_idx == s);
+
+        l1i_data_set data_set(
+            .clk(clk),
+            .rst(rst),
+            .read_en(set_read),
+            .read_way(read_way),
+            .data_out(set_data_out[s]),
+            .write_en(set_fill),
+            .write_way(fill_way),
+            .data_in(fill_data)
+        );
+    end endgenerate
+
+    // Mux results based on set index (combinational)
+    wire [511:0] mux_line_data = set_data_out[read_set_idx];
+
+    // Extract 32 bytes based on offset
+    wire [255:0] selected_fetch;
+    l1i_fetch_selector fetch_sel(
+        .line_data(mux_line_data),
+        .offset(read_offset),
+        .fetch_data(selected_fetch)
+    );
+
+    // Pipeline register for output
+    wire next_data_valid = read_valid;
+
+    generate for (bit = 0; bit < 256; bit = bit + 1) begin
+        dff data_out_ff(.d(selected_fetch[bit]), .clk(clk), .q(read_data[bit]), .qn());
+    end endgenerate
+
+    dff valid_ff(.d(next_data_valid), .clk(clk), .q(read_data_valid), .qn());
+endmodule
+
+// Fill buffer for receiving data from L2 (critical word first)
+module l1i_fill_buffer(
+    input clk,
+    input rst,
+
+    // Fill request
+    input start_fill,
+    input [6:0] fill_set_idx,
+    input [2:0] fill_way,
+    input [50:0] fill_tag,
+    input [5:0] critical_offset,  // Which 8-byte chunk needed first
+
+    // L2 data arrival (8 bytes per cycle, 8 cycles total)
+    input l2_data_valid,
+    input [63:0] l2_data,
+    input [2:0] l2_chunk_idx,  // Which 8-byte chunk
+
+    // Fill complete output
+    output fill_complete,
+    output [6:0] complete_set_idx,
+    output [2:0] complete_way,
+    output [511:0] complete_data,
+
+    // Critical word available
+    output critical_ready,
+    output [63:0] critical_data
+);
+    // State
+    wire [7:0] chunks_valid;  // Which chunks have arrived
+    wire [511:0] buffer_data;
+    wire [6:0] set_idx_reg;
+    wire [2:0] way_reg;
+    wire [5:0] critical_reg;
+    wire active;
+
+    // Active flag
+    wire next_active = start_fill ? 1'b1 : (fill_complete ? 1'b0 : active);
+    dff active_ff(.d(next_active), .clk(clk), .q(active), .qn());
+
+    // Set/way/critical registers
+    generate for (bit = 0; bit < 7; bit = bit + 1) begin
+        wire d = start_fill ? fill_set_idx[bit] : set_idx_reg[bit];
+        dff set_ff(.d(d), .clk(clk), .q(set_idx_reg[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        wire d = start_fill ? fill_way[bit] : way_reg[bit];
+        dff way_ff(.d(d), .clk(clk), .q(way_reg[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 6; bit = bit + 1) begin
+        wire d = start_fill ? critical_offset[bit] : critical_reg[bit];
+        dff critical_ff(.d(d), .clk(clk), .q(critical_reg[bit]), .qn());
+    end endgenerate
+
+    // Chunk valid tracking
+    generate for (c = 0; c < 8; c = c + 1) begin
+        wire chunk_arriving = l2_data_valid & (l2_chunk_idx == c);
+        wire next_valid = start_fill ? 1'b0 : (chunk_arriving ? 1'b1 : chunks_valid[c]);
+        dff chunk_valid_ff(.d(next_valid), .clk(clk), .q(chunks_valid[c]), .qn());
+    end endgenerate
+
+    // Data buffer (64 bits × 8 chunks = 512 bits)
+    generate for (c = 0; c < 8; c = c + 1) begin
+        wire chunk_arriving = l2_data_valid & (l2_chunk_idx == c);
+        generate for (bit = 0; bit < 64; bit = bit + 1) begin
+            wire d = chunk_arriving ? l2_data[bit] : buffer_data[c*64 + bit];
+            dff data_ff(.d(d), .clk(clk), .q(buffer_data[c*64 + bit]), .qn());
+        end endgenerate
+    end endgenerate
+
+    // Fill complete when all chunks arrived
+    assign fill_complete = active & (&chunks_valid);
+    assign complete_set_idx = set_idx_reg;
+    assign complete_way = way_reg;
+    assign complete_data = buffer_data;
+
+    // Critical word ready when that chunk arrives
+    wire [2:0] critical_chunk = critical_reg[5:3];  // Chunk containing critical word
+    assign critical_ready = active & chunks_valid[critical_chunk];
+    assign critical_data = (critical_chunk == 3'd0) ? buffer_data[63:0] :
+                          (critical_chunk == 3'd1) ? buffer_data[127:64] :
+                          (critical_chunk == 3'd2) ? buffer_data[191:128] :
+                          (critical_chunk == 3'd3) ? buffer_data[255:192] :
+                          (critical_chunk == 3'd4) ? buffer_data[319:256] :
+                          (critical_chunk == 3'd5) ? buffer_data[383:320] :
+                          (critical_chunk == 3'd6) ? buffer_data[447:384] :
+                          buffer_data[511:448];
+endmodule

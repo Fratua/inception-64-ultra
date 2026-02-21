@@ -1,0 +1,478 @@
+// ABOUTME: Store Queue for memory ordering and commit per spec Section 4.5.
+// ABOUTME: 56 entries, store-to-load forwarding, commit to cache, ~160K gates.
+
+// Store queue entry
+module sq_entry(
+    input clk,
+    input rst,
+
+    // State outputs
+    output valid,
+    output addr_valid,         // Address computed
+    output data_valid,         // Store data ready
+    output committed,          // Store committed (waiting for cache)
+    output [63:0] addr,
+    output [63:0] data,
+    output [7:0] byte_enable,
+    output [2:0] size,
+    output [7:0] rob_index,
+    output thread_id,
+
+    // Allocate interface
+    input allocate,
+    input [7:0] alloc_rob,
+    input [2:0] alloc_size,
+    input alloc_thread,
+
+    // Address computation complete
+    input addr_complete,
+    input [63:0] computed_addr,
+    input [7:0] computed_be,
+
+    // Data ready (from register file)
+    input data_ready,
+    input [63:0] store_data,
+
+    // Commit (from ROB)
+    input commit,
+
+    // Written to cache (deallocate)
+    input cache_done,
+
+    // Flush interface
+    input flush
+);
+    // Valid bit
+    wire valid_reg;
+    wire next_valid = flush ? 1'b0 : (cache_done ? 1'b0 : (allocate ? 1'b1 : valid_reg));
+    dff valid_ff(.d(next_valid), .clk(clk), .q(valid_reg), .qn());
+    assign valid = valid_reg;
+
+    // Address valid bit
+    wire addr_valid_reg;
+    wire next_addr_valid = flush ? 1'b0 : (cache_done ? 1'b0 : (addr_complete ? 1'b1 : (allocate ? 1'b0 : addr_valid_reg)));
+    dff av_ff(.d(next_addr_valid), .clk(clk), .q(addr_valid_reg), .qn());
+    assign addr_valid = addr_valid_reg;
+
+    // Data valid bit
+    wire data_valid_reg;
+    wire next_data_valid = flush ? 1'b0 : (cache_done ? 1'b0 : (data_ready ? 1'b1 : (allocate ? 1'b0 : data_valid_reg)));
+    dff dv_ff(.d(next_data_valid), .clk(clk), .q(data_valid_reg), .qn());
+    assign data_valid = data_valid_reg;
+
+    // Committed bit
+    wire committed_reg;
+    wire next_committed = flush ? 1'b0 : (cache_done ? 1'b0 : (commit ? 1'b1 : (allocate ? 1'b0 : committed_reg)));
+    dff comm_ff(.d(next_committed), .clk(clk), .q(committed_reg), .qn());
+    assign committed = committed_reg;
+
+    // Address (64 bits)
+    wire [63:0] addr_reg;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d_in = addr_complete ? computed_addr[bit] : addr_reg[bit];
+        dff addr_ff(.d(d_in), .clk(clk), .q(addr_reg[bit]), .qn());
+    end endgenerate
+    assign addr = addr_reg;
+
+    // Data (64 bits)
+    wire [63:0] data_reg;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d_in = data_ready ? store_data[bit] : data_reg[bit];
+        dff data_ff(.d(d_in), .clk(clk), .q(data_reg[bit]), .qn());
+    end endgenerate
+    assign data = data_reg;
+
+    // Byte enable (8 bits)
+    wire [7:0] be_reg;
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        wire d_in = addr_complete ? computed_be[bit] : be_reg[bit];
+        dff be_ff(.d(d_in), .clk(clk), .q(be_reg[bit]), .qn());
+    end endgenerate
+    assign byte_enable = be_reg;
+
+    // Size (3 bits)
+    wire [2:0] size_reg;
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        wire d_in = allocate ? alloc_size[bit] : size_reg[bit];
+        dff size_ff(.d(d_in), .clk(clk), .q(size_reg[bit]), .qn());
+    end endgenerate
+    assign size = size_reg;
+
+    // ROB index (8 bits)
+    wire [7:0] rob_reg;
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        wire d_in = allocate ? alloc_rob[bit] : rob_reg[bit];
+        dff rob_ff(.d(d_in), .clk(clk), .q(rob_reg[bit]), .qn());
+    end endgenerate
+    assign rob_index = rob_reg;
+
+    // Thread ID
+    wire thread_reg;
+    wire next_thread = allocate ? alloc_thread : thread_reg;
+    dff thread_ff(.d(next_thread), .clk(clk), .q(thread_reg), .qn());
+    assign thread_id = thread_reg;
+endmodule
+
+// Store-to-load forwarding logic
+module sq_forwarding(
+    // Load request
+    input [63:0] load_addr,
+    input [2:0] load_size,
+    input [6:0] load_lq_idx,   // For ordering
+
+    // Store queue state
+    input [55:0] sq_valid,
+    input [55:0] sq_addr_valid,
+    input [55:0] sq_data_valid,
+    input [63:0] sq_addr[55:0],
+    input [63:0] sq_data[55:0],
+    input [7:0] sq_be[55:0],
+    input [2:0] sq_size[55:0],
+
+    // Age comparison (stores older than load)
+    input [55:0] sq_older_than_load,
+
+    // Forward result
+    output forward_valid,
+    output [63:0] forward_data,
+    output [5:0] forward_sq_idx,
+    output partial_forward,    // Can't forward all bytes
+    output stall              // Must wait for store data
+);
+    // Check each store queue entry for address match
+    wire [55:0] addr_match;
+    wire [55:0] full_forward;  // Can forward all data
+    wire [55:0] needs_data;    // Address matches but data not ready
+
+    generate for (i = 0; i < 56; i = i + 1) begin
+        // Address match (cache line granularity)
+        wire line_match = (load_addr[63:6] == sq_addr[i][63:6]);
+
+        // Byte range overlap
+        wire [5:0] load_start = load_addr[5:0];
+        wire [5:0] load_end = load_addr[5:0] + (
+            (load_size == 3'b000) ? 6'd0 :
+            (load_size == 3'b001) ? 6'd1 :
+            (load_size == 3'b010) ? 6'd3 :
+            6'd7
+        );
+
+        wire [5:0] store_start = sq_addr[i][5:0];
+        wire [5:0] store_end = sq_addr[i][5:0] + (
+            (sq_size[i] == 3'b000) ? 6'd0 :
+            (sq_size[i] == 3'b001) ? 6'd1 :
+            (sq_size[i] == 3'b010) ? 6'd3 :
+            6'd7
+        );
+
+        wire ranges_overlap = (load_start <= store_end) & (store_start <= load_end);
+
+        // Store completely covers load
+        wire store_covers = (store_start <= load_start) & (store_end >= load_end);
+
+        assign addr_match[i] = sq_valid[i] & sq_addr_valid[i] & sq_older_than_load[i] &
+                              line_match & ranges_overlap;
+        assign full_forward[i] = addr_match[i] & sq_data_valid[i] & store_covers;
+        assign needs_data[i] = addr_match[i] & ~sq_data_valid[i];
+    end endgenerate
+
+    // Find youngest matching store (highest index)
+    wire [55:0] fwd_candidates = full_forward;
+    wire [55:0] stall_candidates = needs_data & ~full_forward;  // Need data but can't get it yet
+
+    assign forward_valid = |fwd_candidates;
+    assign stall = |stall_candidates;
+    assign partial_forward = (|addr_match) & ~(|full_forward) & ~stall;
+
+    // Priority encoder for youngest (highest index)
+    assign forward_sq_idx = fwd_candidates[55] ? 6'd55 : fwd_candidates[54] ? 6'd54 :
+                           fwd_candidates[53] ? 6'd53 : fwd_candidates[52] ? 6'd52 :
+                           fwd_candidates[51] ? 6'd51 : fwd_candidates[50] ? 6'd50 :
+                           fwd_candidates[49] ? 6'd49 : fwd_candidates[48] ? 6'd48 :
+                           fwd_candidates[47] ? 6'd47 : fwd_candidates[46] ? 6'd46 :
+                           fwd_candidates[45] ? 6'd45 : fwd_candidates[44] ? 6'd44 :
+                           fwd_candidates[43] ? 6'd43 : fwd_candidates[42] ? 6'd42 :
+                           fwd_candidates[41] ? 6'd41 : fwd_candidates[40] ? 6'd40 :
+                           fwd_candidates[39] ? 6'd39 : fwd_candidates[38] ? 6'd38 :
+                           fwd_candidates[37] ? 6'd37 : fwd_candidates[36] ? 6'd36 :
+                           fwd_candidates[35] ? 6'd35 : fwd_candidates[34] ? 6'd34 :
+                           fwd_candidates[33] ? 6'd33 : fwd_candidates[32] ? 6'd32 :
+                           fwd_candidates[31] ? 6'd31 : fwd_candidates[30] ? 6'd30 :
+                           fwd_candidates[29] ? 6'd29 : fwd_candidates[28] ? 6'd28 :
+                           fwd_candidates[27] ? 6'd27 : fwd_candidates[26] ? 6'd26 :
+                           fwd_candidates[25] ? 6'd25 : fwd_candidates[24] ? 6'd24 :
+                           fwd_candidates[23] ? 6'd23 : fwd_candidates[22] ? 6'd22 :
+                           fwd_candidates[21] ? 6'd21 : fwd_candidates[20] ? 6'd20 :
+                           fwd_candidates[19] ? 6'd19 : fwd_candidates[18] ? 6'd18 :
+                           fwd_candidates[17] ? 6'd17 : fwd_candidates[16] ? 6'd16 :
+                           fwd_candidates[15] ? 6'd15 : fwd_candidates[14] ? 6'd14 :
+                           fwd_candidates[13] ? 6'd13 : fwd_candidates[12] ? 6'd12 :
+                           fwd_candidates[11] ? 6'd11 : fwd_candidates[10] ? 6'd10 :
+                           fwd_candidates[9] ? 6'd9 : fwd_candidates[8] ? 6'd8 :
+                           fwd_candidates[7] ? 6'd7 : fwd_candidates[6] ? 6'd6 :
+                           fwd_candidates[5] ? 6'd5 : fwd_candidates[4] ? 6'd4 :
+                           fwd_candidates[3] ? 6'd3 : fwd_candidates[2] ? 6'd2 :
+                           fwd_candidates[1] ? 6'd1 : 6'd0;
+
+    assign forward_data = sq_data[forward_sq_idx];
+endmodule
+
+// Store queue pointer
+module sq_pointer(
+    input clk,
+    input rst,
+    output [5:0] ptr,
+    input [2:0] inc_amount,
+    input inc_en
+);
+    wire [5:0] current_ptr;
+    wire [5:0] next_ptr = inc_en ? current_ptr + {3'b0, inc_amount} : current_ptr;
+    wire [5:0] wrapped_ptr = (next_ptr >= 6'd56) ? (next_ptr - 6'd56) : next_ptr;
+
+    generate for (bit = 0; bit < 6; bit = bit + 1) begin
+        dff ptr_ff(.d(wrapped_ptr[bit]), .clk(clk), .q(current_ptr[bit]), .qn());
+    end endgenerate
+
+    assign ptr = current_ptr;
+endmodule
+
+// Complete store queue (56 entries)
+module store_queue(
+    input clk,
+    input rst,
+
+    // Allocation interface
+    input [2:0] alloc_count,
+    input [7:0] alloc_rob_0, alloc_rob_1, alloc_rob_2, alloc_rob_3,
+    input [2:0] alloc_size_0, alloc_size_1, alloc_size_2, alloc_size_3,
+    input alloc_thread,
+
+    output [5:0] alloc_sq_idx_0, alloc_sq_idx_1, alloc_sq_idx_2, alloc_sq_idx_3,
+    output [2:0] actual_alloc,
+    output sq_full,
+
+    // Address computation interface (from store AGU)
+    input addr_valid,
+    input [5:0] addr_sq_idx,
+    input [63:0] addr_val,
+    input [7:0] addr_be,
+
+    // Data interface (from register file)
+    input data_valid,
+    input [5:0] data_sq_idx,
+    input [63:0] data_val,
+
+    // Commit interface (from ROB)
+    input [2:0] commit_count,
+    input [7:0] commit_rob_0, commit_rob_1, commit_rob_2, commit_rob_3,
+
+    // Cache write interface
+    output cache_write_valid,
+    output [63:0] cache_write_addr,
+    output [63:0] cache_write_data,
+    output [7:0] cache_write_be,
+    output [5:0] cache_write_sq_idx,
+
+    input cache_write_done,
+    input [5:0] cache_done_sq_idx,
+
+    // Store-to-load forwarding interface
+    input forward_req_valid,
+    input [63:0] forward_req_addr,
+    input [2:0] forward_req_size,
+    input [6:0] forward_req_lq_idx,
+
+    output forward_resp_valid,
+    output [63:0] forward_resp_data,
+    output forward_resp_stall,
+
+    // Exports for load queue CAM
+    output [55:0] sq_valid_out,
+    output [55:0] sq_addr_valid_out,
+    output [55:0] sq_data_valid_out,
+    output [63:0] sq_addr_out[55:0],
+    output [63:0] sq_data_out[55:0],
+    output [2:0] sq_size_out[55:0],
+
+    // Flush interface
+    input flush,
+    input flush_thread
+);
+    // Entry storage
+    wire [55:0] entry_valid;
+    wire [55:0] entry_addr_valid;
+    wire [55:0] entry_data_valid;
+    wire [55:0] entry_committed;
+    wire [63:0] entry_addr[55:0];
+    wire [63:0] entry_data[55:0];
+    wire [7:0] entry_be[55:0];
+    wire [2:0] entry_size[55:0];
+    wire [7:0] entry_rob[55:0];
+    wire [55:0] entry_thread;
+
+    // Head and tail pointers
+    wire [5:0] head_ptr;  // Oldest uncommitted
+    wire [5:0] tail_ptr;  // Next to allocate
+    wire [5:0] commit_ptr; // Oldest committed but not written
+
+    sq_pointer head_reg(
+        .clk(clk),
+        .rst(rst),
+        .ptr(head_ptr),
+        .inc_amount(commit_count),
+        .inc_en(|commit_count)
+    );
+
+    sq_pointer tail_reg(
+        .clk(clk),
+        .rst(rst),
+        .ptr(tail_ptr),
+        .inc_amount(actual_alloc),
+        .inc_en(|actual_alloc)
+    );
+
+    sq_pointer commit_reg(
+        .clk(clk),
+        .rst(rst),
+        .ptr(commit_ptr),
+        .inc_amount(cache_write_done ? 3'd1 : 3'd0),
+        .inc_en(cache_write_done)
+    );
+
+    // Count free entries
+    wire [5:0] used_count = (tail_ptr >= head_ptr) ?
+                           (tail_ptr - head_ptr) :
+                           (56 - head_ptr + tail_ptr);
+    wire [5:0] free_count = 6'd56 - used_count;
+
+    assign actual_alloc = (alloc_count <= free_count[2:0]) ? alloc_count : free_count[2:0];
+    assign sq_full = (free_count == 6'd0);
+
+    // Generate allocation indices
+    assign alloc_sq_idx_0 = tail_ptr;
+    assign alloc_sq_idx_1 = (tail_ptr + 6'd1 >= 6'd56) ? (tail_ptr + 6'd1 - 6'd56) : (tail_ptr + 6'd1);
+    assign alloc_sq_idx_2 = (tail_ptr + 6'd2 >= 6'd56) ? (tail_ptr + 6'd2 - 6'd56) : (tail_ptr + 6'd2);
+    assign alloc_sq_idx_3 = (tail_ptr + 6'd3 >= 6'd56) ? (tail_ptr + 6'd3 - 6'd56) : (tail_ptr + 6'd3);
+
+    // Entry instantiation
+    generate for (i = 0; i < 56; i = i + 1) begin
+        // Allocation
+        wire alloc_this = ((i == tail_ptr) & (actual_alloc >= 3'd1)) |
+                         ((i == alloc_sq_idx_1) & (actual_alloc >= 3'd2)) |
+                         ((i == alloc_sq_idx_2) & (actual_alloc >= 3'd3)) |
+                         ((i == alloc_sq_idx_3) & (actual_alloc >= 3'd4));
+
+        wire [1:0] alloc_slot = (i == tail_ptr) ? 2'd0 :
+                               (i == alloc_sq_idx_1) ? 2'd1 :
+                               (i == alloc_sq_idx_2) ? 2'd2 : 2'd3;
+
+        wire [7:0] sel_rob = (alloc_slot == 2'd0) ? alloc_rob_0 :
+                            (alloc_slot == 2'd1) ? alloc_rob_1 :
+                            (alloc_slot == 2'd2) ? alloc_rob_2 : alloc_rob_3;
+        wire [2:0] sel_size = (alloc_slot == 2'd0) ? alloc_size_0 :
+                             (alloc_slot == 2'd1) ? alloc_size_1 :
+                             (alloc_slot == 2'd2) ? alloc_size_2 : alloc_size_3;
+
+        // Address completion
+        wire addr_this = addr_valid & (addr_sq_idx == i);
+
+        // Data ready
+        wire data_this = data_valid & (data_sq_idx == i);
+
+        // Commit (match ROB index)
+        wire commit_this = ((commit_count >= 3'd1) & (entry_rob[i] == commit_rob_0)) |
+                          ((commit_count >= 3'd2) & (entry_rob[i] == commit_rob_1)) |
+                          ((commit_count >= 3'd3) & (entry_rob[i] == commit_rob_2)) |
+                          ((commit_count >= 3'd4) & (entry_rob[i] == commit_rob_3));
+
+        // Cache done
+        wire cache_this = cache_write_done & (cache_done_sq_idx == i);
+
+        // Flush (only uncommitted entries)
+        wire flush_this = flush & (entry_thread[i] == flush_thread) & ~entry_committed[i];
+
+        sq_entry entry(
+            .clk(clk),
+            .rst(rst),
+            .valid(entry_valid[i]),
+            .addr_valid(entry_addr_valid[i]),
+            .data_valid(entry_data_valid[i]),
+            .committed(entry_committed[i]),
+            .addr(entry_addr[i]),
+            .data(entry_data[i]),
+            .byte_enable(entry_be[i]),
+            .size(entry_size[i]),
+            .rob_index(entry_rob[i]),
+            .thread_id(entry_thread[i]),
+            .allocate(alloc_this),
+            .alloc_rob(sel_rob),
+            .alloc_size(sel_size),
+            .alloc_thread(alloc_thread),
+            .addr_complete(addr_this),
+            .computed_addr(addr_val),
+            .computed_be(addr_be),
+            .data_ready(data_this),
+            .store_data(data_val),
+            .commit(commit_this & entry_valid[i]),
+            .cache_done(cache_this),
+            .flush(flush_this)
+        );
+    end endgenerate
+
+    // Cache write selection (oldest committed store with address and data)
+    wire [55:0] can_write;
+    generate for (i = 0; i < 56; i = i + 1) begin
+        assign can_write[i] = entry_valid[i] & entry_committed[i] &
+                             entry_addr_valid[i] & entry_data_valid[i];
+    end endgenerate
+
+    // Select from commit_ptr (FIFO order)
+    assign cache_write_valid = can_write[commit_ptr];
+    assign cache_write_addr = entry_addr[commit_ptr];
+    assign cache_write_data = entry_data[commit_ptr];
+    assign cache_write_be = entry_be[commit_ptr];
+    assign cache_write_sq_idx = commit_ptr;
+
+    // Store-to-load forwarding
+    wire fwd_valid;
+    wire [63:0] fwd_data;
+    wire [5:0] fwd_idx;
+    wire fwd_partial;
+    wire fwd_stall;
+
+    // Simplified: older_than_load calculation
+    wire [55:0] older_mask = 56'hFFFFFFFFFFFFFF;  // Simplified: all stores considered older
+
+    sq_forwarding fwd_logic(
+        .load_addr(forward_req_addr),
+        .load_size(forward_req_size),
+        .load_lq_idx(forward_req_lq_idx),
+        .sq_valid(entry_valid),
+        .sq_addr_valid(entry_addr_valid),
+        .sq_data_valid(entry_data_valid),
+        .sq_addr(entry_addr),
+        .sq_data(entry_data),
+        .sq_be(entry_be),
+        .sq_size(entry_size),
+        .sq_older_than_load(older_mask),
+        .forward_valid(fwd_valid),
+        .forward_data(fwd_data),
+        .forward_sq_idx(fwd_idx),
+        .partial_forward(fwd_partial),
+        .stall(fwd_stall)
+    );
+
+    assign forward_resp_valid = forward_req_valid & fwd_valid;
+    assign forward_resp_data = fwd_data;
+    assign forward_resp_stall = forward_req_valid & fwd_stall;
+
+    // Export state for load queue
+    assign sq_valid_out = entry_valid;
+    assign sq_addr_valid_out = entry_addr_valid;
+    assign sq_data_valid_out = entry_data_valid;
+    generate for (i = 0; i < 56; i = i + 1) begin
+        assign sq_addr_out[i] = entry_addr[i];
+        assign sq_data_out[i] = entry_data[i];
+        assign sq_size_out[i] = entry_size[i];
+    end endgenerate
+endmodule

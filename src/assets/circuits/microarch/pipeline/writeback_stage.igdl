@@ -1,0 +1,223 @@
+// ABOUTME: Writeback pipeline stage B5 per spec Section 4.1.
+// ABOUTME: Result broadcast, PRF write, ROB completion marking. ~25K gates.
+
+// B5: Writeback Stage
+// Writes results to Physical Register File
+// Broadcasts result tags for wakeup
+// Marks ROB entries as complete
+module writeback_stage_b5(
+    input clk,
+    input rst,
+    input stall,
+
+    // From B3 (single-cycle completions)
+    input [9:0] b3_valid,
+    input [639:0] b3_result,
+    input [89:0] b3_pd,
+    input [79:0] b3_rob,
+    input [9:0] b3_complete,
+    input [9:0] b3_exception,
+    input [9:0] b3_branch_taken,
+    input [639:0] b3_branch_target,
+
+    // From B4 (multi-cycle completions)
+    input [9:0] b4_valid,
+    input [639:0] b4_result,
+    input [89:0] b4_pd,
+    input [79:0] b4_rob,
+    input [9:0] b4_complete,
+    input [9:0] b4_exception,
+
+    // Physical Register File write ports (10 ports)
+    output prf_we_0, prf_we_1, prf_we_2, prf_we_3, prf_we_4,
+    output prf_we_5, prf_we_6, prf_we_7, prf_we_8, prf_we_9,
+    output [8:0] prf_wr_addr_0, prf_wr_addr_1, prf_wr_addr_2, prf_wr_addr_3, prf_wr_addr_4,
+    output [8:0] prf_wr_addr_5, prf_wr_addr_6, prf_wr_addr_7, prf_wr_addr_8, prf_wr_addr_9,
+    output [63:0] prf_wr_data_0, prf_wr_data_1, prf_wr_data_2, prf_wr_data_3, prf_wr_data_4,
+    output [63:0] prf_wr_data_5, prf_wr_data_6, prf_wr_data_7, prf_wr_data_8, prf_wr_data_9,
+
+    // ROB completion ports (10 ports)
+    output rob_complete_0, rob_complete_1, rob_complete_2, rob_complete_3, rob_complete_4,
+    output rob_complete_5, rob_complete_6, rob_complete_7, rob_complete_8, rob_complete_9,
+    output [7:0] rob_complete_idx_0, rob_complete_idx_1, rob_complete_idx_2, rob_complete_idx_3, rob_complete_idx_4,
+    output [7:0] rob_complete_idx_5, rob_complete_idx_6, rob_complete_idx_7, rob_complete_idx_8, rob_complete_idx_9,
+    output rob_exception_0, rob_exception_1, rob_exception_2, rob_exception_3, rob_exception_4,
+    output rob_exception_5, rob_exception_6, rob_exception_7, rob_exception_8, rob_exception_9,
+
+    // Wakeup broadcast (for Issue Queue)
+    output [9:0] wakeup_valid,
+    output [89:0] wakeup_tag,  // 10 × 9 bits
+    output [639:0] wakeup_data, // 10 × 64 bits (for bypass)
+
+    // Branch misprediction output
+    output mispredict_valid,
+    output [63:0] mispredict_target,
+    output [7:0] mispredict_rob_idx
+);
+    // Merge single-cycle (B3) and multi-cycle (B4) completions
+    // B3 has priority for ports 0-9, B4 uses remaining ports
+    wire [9:0] write_valid;
+    wire [8:0] write_pd[9:0];
+    wire [63:0] write_result[9:0];
+    wire [7:0] write_rob[9:0];
+    wire [9:0] write_exception;
+    wire [9:0] write_branch_taken;
+    wire [63:0] write_branch_target[9:0];
+
+    // Extract per-port data from B3
+    wire [8:0] b3_pd_arr[9:0];
+    wire [63:0] b3_result_arr[9:0];
+    wire [7:0] b3_rob_arr[9:0];
+    wire [63:0] b3_target_arr[9:0];
+
+    generate for (i = 0; i < 10; i = i + 1) begin
+        assign b3_pd_arr[i] = b3_pd[i*9 +: 9];
+        assign b3_result_arr[i] = b3_result[i*64 +: 64];
+        assign b3_rob_arr[i] = b3_rob[i*8 +: 8];
+        assign b3_target_arr[i] = b3_branch_target[i*64 +: 64];
+    end endgenerate
+
+    // Extract per-port data from B4
+    wire [8:0] b4_pd_arr[9:0];
+    wire [63:0] b4_result_arr[9:0];
+    wire [7:0] b4_rob_arr[9:0];
+
+    generate for (i = 0; i < 10; i = i + 1) begin
+        assign b4_pd_arr[i] = b4_pd[i*9 +: 9];
+        assign b4_result_arr[i] = b4_result[i*64 +: 64];
+        assign b4_rob_arr[i] = b4_rob[i*8 +: 8];
+    end endgenerate
+
+    // Merge: B3 single-cycle completions have priority
+    // For simplicity, use B3 for ports 0-4, B4 for ports 5-9
+    // (In real impl, would use more sophisticated arbitration)
+    assign write_valid[0] = b3_valid[0] & b3_complete[0] & ~stall;
+    assign write_valid[1] = b3_valid[1] & b3_complete[1] & ~stall;
+    assign write_valid[2] = b3_valid[2] & b3_complete[2] & ~stall;
+    assign write_valid[3] = b3_valid[3] & b3_complete[3] & ~stall;
+    assign write_valid[4] = b3_valid[4] & b3_complete[4] & ~stall;
+    assign write_valid[5] = (b3_valid[5] & b3_complete[5]) | (b4_valid[0] & b4_complete[0]) & ~stall;
+    assign write_valid[6] = (b3_valid[6] & b3_complete[6]) | (b4_valid[1] & b4_complete[1]) & ~stall;
+    assign write_valid[7] = (b3_valid[7] & b3_complete[7]) | (b4_valid[2] & b4_complete[2]) & ~stall;
+    assign write_valid[8] = (b3_valid[8] & b3_complete[8]) | (b4_valid[3] & b4_complete[3]) & ~stall;
+    assign write_valid[9] = (b3_valid[9] & b3_complete[9]) | (b4_valid[4] & b4_complete[4]) & ~stall;
+
+    generate for (i = 0; i < 5; i = i + 1) begin
+        assign write_pd[i] = b3_pd_arr[i];
+        assign write_result[i] = b3_result_arr[i];
+        assign write_rob[i] = b3_rob_arr[i];
+    end endgenerate
+
+    generate for (i = 5; i < 10; i = i + 1) begin
+        wire use_b3 = b3_valid[i] & b3_complete[i];
+        assign write_pd[i] = use_b3 ? b3_pd_arr[i] : b4_pd_arr[i-5];
+        assign write_result[i] = use_b3 ? b3_result_arr[i] : b4_result_arr[i-5];
+        assign write_rob[i] = use_b3 ? b3_rob_arr[i] : b4_rob_arr[i-5];
+    end endgenerate
+
+    assign write_exception = b3_exception | {b4_exception[4:0], 5'b0};
+    assign write_branch_taken = b3_branch_taken;
+
+    generate for (i = 0; i < 10; i = i + 1) begin
+        assign write_branch_target[i] = b3_target_arr[i];
+    end endgenerate
+
+    // Physical Register File writes
+    assign prf_we_0 = write_valid[0] & (write_pd[0] != 9'd0);
+    assign prf_we_1 = write_valid[1] & (write_pd[1] != 9'd0);
+    assign prf_we_2 = write_valid[2] & (write_pd[2] != 9'd0);
+    assign prf_we_3 = write_valid[3] & (write_pd[3] != 9'd0);
+    assign prf_we_4 = write_valid[4] & (write_pd[4] != 9'd0);
+    assign prf_we_5 = write_valid[5] & (write_pd[5] != 9'd0);
+    assign prf_we_6 = write_valid[6] & (write_pd[6] != 9'd0);
+    assign prf_we_7 = write_valid[7] & (write_pd[7] != 9'd0);
+    assign prf_we_8 = write_valid[8] & (write_pd[8] != 9'd0);
+    assign prf_we_9 = write_valid[9] & (write_pd[9] != 9'd0);
+
+    assign prf_wr_addr_0 = write_pd[0]; assign prf_wr_addr_1 = write_pd[1];
+    assign prf_wr_addr_2 = write_pd[2]; assign prf_wr_addr_3 = write_pd[3];
+    assign prf_wr_addr_4 = write_pd[4]; assign prf_wr_addr_5 = write_pd[5];
+    assign prf_wr_addr_6 = write_pd[6]; assign prf_wr_addr_7 = write_pd[7];
+    assign prf_wr_addr_8 = write_pd[8]; assign prf_wr_addr_9 = write_pd[9];
+
+    assign prf_wr_data_0 = write_result[0]; assign prf_wr_data_1 = write_result[1];
+    assign prf_wr_data_2 = write_result[2]; assign prf_wr_data_3 = write_result[3];
+    assign prf_wr_data_4 = write_result[4]; assign prf_wr_data_5 = write_result[5];
+    assign prf_wr_data_6 = write_result[6]; assign prf_wr_data_7 = write_result[7];
+    assign prf_wr_data_8 = write_result[8]; assign prf_wr_data_9 = write_result[9];
+
+    // ROB completion marking
+    assign rob_complete_0 = write_valid[0]; assign rob_complete_1 = write_valid[1];
+    assign rob_complete_2 = write_valid[2]; assign rob_complete_3 = write_valid[3];
+    assign rob_complete_4 = write_valid[4]; assign rob_complete_5 = write_valid[5];
+    assign rob_complete_6 = write_valid[6]; assign rob_complete_7 = write_valid[7];
+    assign rob_complete_8 = write_valid[8]; assign rob_complete_9 = write_valid[9];
+
+    assign rob_complete_idx_0 = write_rob[0]; assign rob_complete_idx_1 = write_rob[1];
+    assign rob_complete_idx_2 = write_rob[2]; assign rob_complete_idx_3 = write_rob[3];
+    assign rob_complete_idx_4 = write_rob[4]; assign rob_complete_idx_5 = write_rob[5];
+    assign rob_complete_idx_6 = write_rob[6]; assign rob_complete_idx_7 = write_rob[7];
+    assign rob_complete_idx_8 = write_rob[8]; assign rob_complete_idx_9 = write_rob[9];
+
+    assign rob_exception_0 = write_exception[0]; assign rob_exception_1 = write_exception[1];
+    assign rob_exception_2 = write_exception[2]; assign rob_exception_3 = write_exception[3];
+    assign rob_exception_4 = write_exception[4]; assign rob_exception_5 = write_exception[5];
+    assign rob_exception_6 = write_exception[6]; assign rob_exception_7 = write_exception[7];
+    assign rob_exception_8 = write_exception[8]; assign rob_exception_9 = write_exception[9];
+
+    // Wakeup broadcast
+    assign wakeup_valid = write_valid;
+
+    generate for (i = 0; i < 10; i = i + 1) begin
+        assign wakeup_tag[i*9 +: 9] = write_pd[i];
+        assign wakeup_data[i*64 +: 64] = write_result[i];
+    end endgenerate
+
+    // Branch misprediction detection
+    // Find first mispredicted branch
+    wire [9:0] mispredict = write_branch_taken;  // Simplified: any taken branch
+    wire has_mispredict = |mispredict;
+
+    // Priority encoder for first misprediction
+    wire [3:0] mispredict_idx =
+        mispredict[0] ? 4'd0 :
+        mispredict[1] ? 4'd1 :
+        mispredict[2] ? 4'd2 :
+        mispredict[3] ? 4'd3 :
+        mispredict[4] ? 4'd4 :
+        mispredict[5] ? 4'd5 :
+        mispredict[6] ? 4'd6 :
+        mispredict[7] ? 4'd7 :
+        mispredict[8] ? 4'd8 :
+        mispredict[9] ? 4'd9 :
+        4'd0;
+
+    assign mispredict_valid = has_mispredict;
+    assign mispredict_target = write_branch_target[mispredict_idx];
+    assign mispredict_rob_idx = write_rob[mispredict_idx];
+endmodule
+
+// Wrapper module for cpu_core.igdl compatibility
+module writeback_stage(
+    input clk,
+    input rst,
+    input thread_id,
+    input [7:0] exec_complete,
+    input [511:0] exec_results,
+    input [55:0] exec_prd,
+    input [63:0] exec_rob_idx,
+    input [7:0] exec_exception,
+    output [7:0] wb_valid,
+    output [55:0] wb_prd,
+    output [511:0] wb_data,
+    output [7:0] rob_complete_valid,
+    output [63:0] rob_complete_idx,
+    input flush
+);
+    // Pass-through
+    assign wb_valid = exec_complete & ~{8{flush}};
+    assign wb_prd = exec_prd;
+    assign wb_data = exec_results;
+    assign rob_complete_valid = wb_valid;
+    assign rob_complete_idx = exec_rob_idx;
+endmodule

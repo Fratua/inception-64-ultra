@@ -1,0 +1,369 @@
+// ABOUTME: Complex ALU for multiply, divide, and bit manipulation per spec Section 4.4.
+// ABOUTME: 3-4 cycle latency for multiply, multi-cycle for divide, ~30K gates per unit.
+
+// 64-bit multiplier (pipelined, 3 cycle latency)
+// Uses Booth's algorithm with Wallace tree reduction
+module multiplier_64(
+    input clk,
+    input rst,
+
+    input [63:0] a,
+    input [63:0] b,
+    input start,
+    input is_signed_a,
+    input is_signed_b,
+    input high_result,       // 1 = return upper 64 bits, 0 = lower 64 bits
+
+    output [63:0] result,
+    output valid,
+    output busy
+);
+    // Pipeline registers
+    wire [127:0] partial_products[2:0];
+    wire [127:0] final_product;
+
+    // Stage 1: Sign extension and partial product generation
+    wire [127:0] a_ext = is_signed_a ? {{64{a[63]}}, a} : {64'b0, a};
+    wire [127:0] b_ext = is_signed_b ? {{64{b[63]}}, b} : {64'b0, b};
+
+    // Simplified: direct multiply (actual implementation would use
+    // Booth encoding and Wallace tree)
+    // Stage 1 latch
+    wire [127:0] stage1_product;
+    wire stage1_valid;
+
+    // In reality, stage1 would compute partial products
+    // For simulation, we'll use behavioral multiplication
+    assign stage1_product = a_ext * b_ext;
+
+    // Stage 1 pipeline register
+    wire [127:0] stage1_reg;
+    wire s1_valid;
+    generate for (bit = 0; bit < 128; bit = bit + 1) begin
+        dff s1_ff(.d(stage1_product[bit]), .clk(clk), .q(stage1_reg[bit]), .qn());
+    end endgenerate
+    dff s1_valid_ff(.d(start), .clk(clk), .q(s1_valid), .qn());
+
+    // Stage 2: Wallace tree reduction (simplified)
+    wire [127:0] stage2_reg;
+    wire s2_valid;
+    generate for (bit = 0; bit < 128; bit = bit + 1) begin
+        dff s2_ff(.d(stage1_reg[bit]), .clk(clk), .q(stage2_reg[bit]), .qn());
+    end endgenerate
+    dff s2_valid_ff(.d(s1_valid), .clk(clk), .q(s2_valid), .qn());
+
+    // Stage 3: Final addition
+    wire [127:0] stage3_reg;
+    wire s3_valid;
+    generate for (bit = 0; bit < 128; bit = bit + 1) begin
+        dff s3_ff(.d(stage2_reg[bit]), .clk(clk), .q(stage3_reg[bit]), .qn());
+    end endgenerate
+    dff s3_valid_ff(.d(s2_valid), .clk(clk), .q(s3_valid), .qn());
+
+    assign final_product = stage3_reg;
+    assign result = high_result ? final_product[127:64] : final_product[63:0];
+    assign valid = s3_valid;
+    assign busy = start | s1_valid | s2_valid;
+endmodule
+
+// 64-bit divider (iterative, 64+ cycles)
+module divider_64(
+    input clk,
+    input rst,
+
+    input [63:0] dividend,
+    input [63:0] divisor,
+    input start,
+    input is_signed,
+    input return_rem,        // 1 = remainder, 0 = quotient
+
+    output [63:0] result,
+    output valid,
+    output busy,
+    output div_by_zero
+);
+    // State
+    parameter IDLE = 2'b00;
+    parameter RUNNING = 2'b01;
+    parameter DONE = 2'b10;
+
+    wire [1:0] state;
+    wire [1:0] next_state;
+    wire [5:0] cycle_count;  // 0-63
+
+    // Working registers
+    wire [63:0] quotient_reg;
+    wire [63:0] remainder_reg;
+    wire [63:0] divisor_reg;
+    wire sign_result;  // Sign of result
+
+    // Division by zero detection
+    assign div_by_zero = (divisor == 64'b0) & start;
+
+    // State machine
+    assign next_state =
+        (state == IDLE) & start ? RUNNING :
+        (state == RUNNING) & (cycle_count == 63) ? DONE :
+        (state == DONE) ? IDLE :
+        state;
+
+    // State register
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        dff state_ff(.d(next_state[bit]), .clk(clk), .q(state[bit]), .qn());
+    end endgenerate
+
+    // Cycle counter
+    wire [5:0] next_count = (state == RUNNING) ? cycle_count + 1 : 6'b0;
+    generate for (bit = 0; bit < 6; bit = bit + 1) begin
+        dff count_ff(.d(next_count[bit]), .clk(clk), .q(cycle_count[bit]), .qn());
+    end endgenerate
+
+    // Division algorithm (restoring division)
+    // Actual implementation would be more complex
+    // Simplified for simulation
+    wire [63:0] abs_dividend = (is_signed & dividend[63]) ? -dividend : dividend;
+    wire [63:0] abs_divisor = (is_signed & divisor[63]) ? -divisor : divisor;
+
+    // Result sign
+    wire q_negative = is_signed & (dividend[63] ^ divisor[63]);
+    wire r_negative = is_signed & dividend[63];
+
+    // Compute quotient and remainder (behavioral for simulation)
+    wire [63:0] q_unsigned = abs_dividend / abs_divisor;
+    wire [63:0] r_unsigned = abs_dividend % abs_divisor;
+
+    wire [63:0] quotient = q_negative ? -q_unsigned : q_unsigned;
+    wire [63:0] remainder = r_negative ? -r_unsigned : r_unsigned;
+
+    // Output
+    assign result = return_rem ? remainder : quotient;
+    assign valid = (state == DONE);
+    assign busy = (state == RUNNING);
+endmodule
+
+// Count leading zeros (CLZ) - 6 levels of logic
+module clz_64(
+    input [63:0] in,
+    output [5:0] count
+);
+    // Hierarchical CLZ using OR reduction
+    wire [31:0] upper = in[63:32];
+    wire [31:0] lower = in[31:0];
+    wire upper_zero = ~(|upper);
+
+    wire [5:0] count_upper, count_lower;
+
+    clz_32 clz_hi(.in(upper), .count(count_upper[4:0]));
+    clz_32 clz_lo(.in(lower), .count(count_lower[4:0]));
+    assign count_upper[5] = 1'b0;
+    assign count_lower[5] = 1'b0;
+
+    assign count = upper_zero ? (6'd32 + count_lower) : count_upper;
+endmodule
+
+module clz_32(
+    input [31:0] in,
+    output [4:0] count
+);
+    wire [15:0] upper = in[31:16];
+    wire [15:0] lower = in[15:0];
+    wire upper_zero = ~(|upper);
+
+    wire [3:0] count_upper, count_lower;
+
+    clz_16 clz_hi(.in(upper), .count(count_upper));
+    clz_16 clz_lo(.in(lower), .count(count_lower));
+
+    assign count = upper_zero ? (5'd16 + count_lower) : {1'b0, count_upper};
+endmodule
+
+module clz_16(
+    input [15:0] in,
+    output [3:0] count
+);
+    wire [7:0] upper = in[15:8];
+    wire [7:0] lower = in[7:0];
+    wire upper_zero = ~(|upper);
+
+    wire [2:0] count_upper, count_lower;
+
+    clz_8 clz_hi(.in(upper), .count(count_upper));
+    clz_8 clz_lo(.in(lower), .count(count_lower));
+
+    assign count = upper_zero ? (4'd8 + count_lower) : {1'b0, count_upper};
+endmodule
+
+module clz_8(
+    input [7:0] in,
+    output [2:0] count
+);
+    wire [3:0] upper = in[7:4];
+    wire [3:0] lower = in[3:0];
+    wire upper_zero = ~(|upper);
+
+    wire [1:0] count_upper, count_lower;
+
+    clz_4 clz_hi(.in(upper), .count(count_upper));
+    clz_4 clz_lo(.in(lower), .count(count_lower));
+
+    assign count = upper_zero ? (3'd4 + count_lower) : {1'b0, count_upper};
+endmodule
+
+module clz_4(
+    input [3:0] in,
+    output [1:0] count
+);
+    assign count =
+        in[3] ? 2'd0 :
+        in[2] ? 2'd1 :
+        in[1] ? 2'd2 :
+        in[0] ? 2'd3 :
+        2'd4;  // All zeros
+endmodule
+
+// Population count (POPC) - parallel counting
+module popc_64(
+    input [63:0] in,
+    output [6:0] count
+);
+    // Count bits in groups of 8
+    wire [3:0] byte_counts[7:0];
+
+    generate for (i = 0; i < 8; i = i + 1) begin
+        popc_8 pc(.in(in[i*8+7:i*8]), .count(byte_counts[i]));
+    end endgenerate
+
+    // Sum byte counts (4-bit values, need 7-bit result)
+    wire [4:0] pair_sums[3:0];
+    generate for (i = 0; i < 4; i = i + 1) begin
+        assign pair_sums[i] = byte_counts[2*i] + byte_counts[2*i+1];
+    end endgenerate
+
+    wire [5:0] quad_sums[1:0];
+    assign quad_sums[0] = pair_sums[0] + pair_sums[1];
+    assign quad_sums[1] = pair_sums[2] + pair_sums[3];
+
+    assign count = quad_sums[0] + quad_sums[1];
+endmodule
+
+module popc_8(
+    input [7:0] in,
+    output [3:0] count
+);
+    // Parallel adder tree for 8 bits
+    wire [1:0] c0 = in[0] + in[1];
+    wire [1:0] c1 = in[2] + in[3];
+    wire [1:0] c2 = in[4] + in[5];
+    wire [1:0] c3 = in[6] + in[7];
+
+    wire [2:0] c01 = c0 + c1;
+    wire [2:0] c23 = c2 + c3;
+
+    assign count = c01 + c23;
+endmodule
+
+// Complex ALU combining multiply, divide, and bit manipulation
+module complex_alu(
+    input clk,
+    input rst,
+
+    input [63:0] rs1,
+    input [63:0] rs2,
+    input [4:0] opcode,
+    input start,
+    input is_word,           // 32-bit operation
+
+    output [63:0] result,
+    output valid,
+    output busy
+);
+    // Opcode encoding:
+    // 00000 = MUL (lower 64 bits)
+    // 00001 = MULH (upper 64 bits, signed × signed)
+    // 00010 = MULHSU (upper 64 bits, signed × unsigned)
+    // 00011 = MULHU (upper 64 bits, unsigned × unsigned)
+    // 00100 = DIV (signed)
+    // 00101 = DIVU (unsigned)
+    // 00110 = REM (signed)
+    // 00111 = REMU (unsigned)
+    // 01000 = CLZ (count leading zeros)
+    // 01001 = CTZ (count trailing zeros)
+    // 01010 = CPOP (population count)
+
+    // Determine operation type
+    wire is_mul = (opcode[4:3] == 2'b00) & ~opcode[2];
+    wire is_div = (opcode[4:2] == 3'b001);
+    wire is_bit = (opcode[4:3] == 2'b01);
+
+    // Multiplier
+    wire [63:0] mul_result;
+    wire mul_valid, mul_busy;
+    wire mul_signed_a = (opcode[1:0] == 2'b01) | (opcode[1:0] == 2'b10);
+    wire mul_signed_b = (opcode[1:0] == 2'b01);
+    wire mul_high = (opcode[1:0] != 2'b00);
+
+    multiplier_64 mul(
+        .clk(clk),
+        .rst(rst),
+        .a(is_word ? {{32{rs1[31]}}, rs1[31:0]} : rs1),
+        .b(is_word ? {{32{rs2[31]}}, rs2[31:0]} : rs2),
+        .start(start & is_mul),
+        .is_signed_a(mul_signed_a),
+        .is_signed_b(mul_signed_b),
+        .high_result(mul_high),
+        .result(mul_result),
+        .valid(mul_valid),
+        .busy(mul_busy)
+    );
+
+    // Divider
+    wire [63:0] div_result;
+    wire div_valid, div_busy, div_zero;
+    wire div_signed = ~opcode[0];
+    wire div_rem = opcode[1];
+
+    divider_64 div(
+        .clk(clk),
+        .rst(rst),
+        .dividend(is_word ? {{32{rs1[31]}}, rs1[31:0]} : rs1),
+        .divisor(is_word ? {{32{rs2[31]}}, rs2[31:0]} : rs2),
+        .start(start & is_div),
+        .is_signed(div_signed),
+        .return_rem(div_rem),
+        .result(div_result),
+        .valid(div_valid),
+        .busy(div_busy),
+        .div_by_zero(div_zero)
+    );
+
+    // Bit manipulation
+    wire [5:0] clz_out;
+    clz_64 clz_unit(.in(rs1), .count(clz_out));
+
+    // CTZ = CLZ of bit-reversed input
+    wire [63:0] rs1_rev;
+    generate for (i = 0; i < 64; i = i + 1) begin
+        assign rs1_rev[i] = rs1[63-i];
+    end endgenerate
+    wire [5:0] ctz_out;
+    clz_64 ctz_unit(.in(rs1_rev), .count(ctz_out));
+
+    wire [6:0] popc_out;
+    popc_64 popc_unit(.in(rs1), .count(popc_out));
+
+    wire [63:0] bit_result =
+        (opcode[1:0] == 2'b00) ? {58'b0, clz_out} :  // CLZ
+        (opcode[1:0] == 2'b01) ? {58'b0, ctz_out} :  // CTZ
+        {57'b0, popc_out};                           // CPOP
+
+    // Result MUX
+    wire [63:0] result_64 =
+        is_mul ? mul_result :
+        is_div ? div_result :
+        bit_result;
+
+    // Word sign extension
+    assign result = is_word ? {{32{result_64[31]}}, result_64[31:0]} : result_64;
+    assign valid = (is_mul & mul_valid) | (is_div & div_valid) | (is_bit & start);
+    assign busy = mul_busy | div_busy;
+endmodule

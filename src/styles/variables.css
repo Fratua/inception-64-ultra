@@ -1,0 +1,98 @@
+/* ABOUTME: CSS custom properties for theming and consistent styling.
+   ABOUTME: VS Code-inspired dark theme colors for the UI. */
+
+:root {
+  /* Background colors */
+  --bg-primary: #1e1e1e;
+  --bg-secondary: #252526;
+  --bg-tertiary: #2d2d2d;
+  --bg-hover: #3c3c3c;
+  --bg-active: #094771;
+  --bg-input: #3c3c3c;
+
+  /* Border colors */
+  --border-primary: #3c3c3c;
+  --border-focus: #007acc;
+
+  /* Text colors */
+  --text-primary: #cccccc;
+  --text-secondary: #9d9d9d;
+  --text-muted: #6e6e6e;
+  --text-highlight: #ffffff;
+
+  /* Accent colors */
+  --accent-primary: #007acc;
+  --accent-hover: #1a8ad4;
+  --accent-focus: #0e639c;
+
+  /* Signal state colors (matching GateRenderer) */
+  --signal-low: #2233ff;
+  --signal-high: #ff3322;
+  --signal-highz: #888888;
+  --signal-unknown: #ffff00;
+
+  /* Selection colors */
+  --selection-bg: #264f78;
+  --selection-highlight: #ffcc00;
+  --selection-outline: #f0a000;
+
+  /* Status colors */
+  --status-success: #4ec9b0;
+  --status-warning: #dcdcaa;
+  --status-error: #f14c4c;
+  --status-info: #4fc1ff;
+
+  /* Spacing */
+  --spacing-xs: 4px;
+  --spacing-sm: 8px;
+  --spacing-md: 12px;
+  --spacing-lg: 16px;
+  --spacing-xl: 24px;
+
+  /* Typography */
+  --font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-family-mono: 'Cascadia Code', 'Fira Code', Consolas, 'Courier New', monospace;
+  --font-size-xs: 10px;
+  --font-size-sm: 11px;
+  --font-size-md: 13px;
+  --font-size-lg: 14px;
+
+  /* Layout dimensions */
+  --toolbar-height: 36px;
+  --sidebar-width: 260px;
+  --bottom-panel-height: 200px;
+  --scrollbar-width: 10px;
+
+  /* Transitions */
+  --transition-fast: 100ms ease;
+  --transition-normal: 200ms ease;
+
+  /* Z-index layers */
+  --z-panel: 10;
+  --z-toolbar: 20;
+  --z-context-menu: 100;
+  --z-modal: 200;
+}
+
+/* Custom scrollbar styling */
+::-webkit-scrollbar {
+  width: var(--scrollbar-width);
+  height: var(--scrollbar-width);
+}
+
+::-webkit-scrollbar-track {
+  background: var(--bg-secondary);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-primary);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--bg-hover);
+}
+
+::-webkit-scrollbar-corner {
+  background: var(--bg-secondary);
+}

@@ -1,0 +1,502 @@
+// ABOUTME: Issue pipeline stage B1 per spec Section 4.1.
+// ABOUTME: Wakeup + select logic, 10-wide issue. ~50K gates (excluding IQ).
+
+// B1: Issue Stage (Wakeup + Select)
+// Selects ready instructions from Issue Queue for execution
+// Broadcasts result tags for wakeup of dependent instructions
+module issue_stage_b1(
+    input clk,
+    input rst,
+    input stall,
+
+    // Wakeup broadcast from writeback (10 ports)
+    input wakeup_valid_0, wakeup_valid_1, wakeup_valid_2, wakeup_valid_3, wakeup_valid_4,
+    input wakeup_valid_5, wakeup_valid_6, wakeup_valid_7, wakeup_valid_8, wakeup_valid_9,
+    input [8:0] wakeup_tag_0, wakeup_tag_1, wakeup_tag_2, wakeup_tag_3, wakeup_tag_4,
+    input [8:0] wakeup_tag_5, wakeup_tag_6, wakeup_tag_7, wakeup_tag_8, wakeup_tag_9,
+
+    // Issue Queue ready status (80 entries)
+    input [79:0] iq_ready,
+    input [79:0] iq_valid,
+    input [319:0] iq_eu,        // 80 × 4 bits execution unit type
+    input [559:0] iq_age,       // 80 × 7 bits age
+
+    // Selected instructions output (10 ports to execution units)
+    output [9:0] issue_valid,
+    output [6:0] issue_iq_idx_0, issue_iq_idx_1, issue_iq_idx_2, issue_iq_idx_3, issue_iq_idx_4,
+    output [6:0] issue_iq_idx_5, issue_iq_idx_6, issue_iq_idx_7, issue_iq_idx_8, issue_iq_idx_9,
+
+    // Execution unit allocation
+    // Port 0-2: Simple ALU (3 units)
+    // Port 3-4: Complex ALU (2 units)
+    // Port 5: Branch unit
+    // Port 6-7: Load AGU (2 units)
+    // Port 8: Store AGU
+    // Port 9: FPU
+
+    // Issue Queue entry removal
+    output [79:0] iq_issue_mask
+);
+    // Execution unit type encoding
+    `define EU_ALU     4'b0000
+    `define EU_CALU    4'b0001
+    `define EU_BRANCH  4'b0010
+    `define EU_LOAD    4'b0011
+    `define EU_STORE   4'b0100
+    `define EU_FPU     4'b0101
+
+    // Extract EU type for each IQ entry
+    wire [3:0] entry_eu[79:0];
+    wire [6:0] entry_age[79:0];
+    generate for (i = 0; i < 80; i = i + 1) begin
+        assign entry_eu[i] = iq_eu[i*4 +: 4];
+        assign entry_age[i] = iq_age[i*7 +: 7];
+    end endgenerate
+
+    // Ready mask per execution unit type
+    wire [79:0] ready_alu;      // Can issue to simple ALU
+    wire [79:0] ready_calu;     // Can issue to complex ALU
+    wire [79:0] ready_branch;   // Can issue to branch unit
+    wire [79:0] ready_load;     // Can issue to load AGU
+    wire [79:0] ready_store;    // Can issue to store AGU
+    wire [79:0] ready_fpu;      // Can issue to FPU
+
+    generate for (i = 0; i < 80; i = i + 1) begin
+        assign ready_alu[i] = iq_ready[i] & iq_valid[i] & (entry_eu[i] == `EU_ALU);
+        assign ready_calu[i] = iq_ready[i] & iq_valid[i] & (entry_eu[i] == `EU_CALU);
+        assign ready_branch[i] = iq_ready[i] & iq_valid[i] & (entry_eu[i] == `EU_BRANCH);
+        assign ready_load[i] = iq_ready[i] & iq_valid[i] & (entry_eu[i] == `EU_LOAD);
+        assign ready_store[i] = iq_ready[i] & iq_valid[i] & (entry_eu[i] == `EU_STORE);
+        assign ready_fpu[i] = iq_ready[i] & iq_valid[i] & (entry_eu[i] == `EU_FPU);
+    end endgenerate
+
+    // Age-based priority selector for each execution unit type
+    // Selects oldest ready entry (highest age value)
+
+    // ALU selector (select 3 oldest)
+    wire [6:0] alu_idx_0, alu_idx_1, alu_idx_2;
+    wire alu_valid_0, alu_valid_1, alu_valid_2;
+    wire [79:0] alu_mask_1, alu_mask_2;
+
+    age_priority_select alu_sel_0(
+        .ready_mask(ready_alu),
+        .age(iq_age),
+        .selected_idx(alu_idx_0),
+        .selected_valid(alu_valid_0)
+    );
+
+    assign alu_mask_1 = ready_alu & ~(80'd1 << alu_idx_0);
+
+    age_priority_select alu_sel_1(
+        .ready_mask(alu_mask_1),
+        .age(iq_age),
+        .selected_idx(alu_idx_1),
+        .selected_valid(alu_valid_1)
+    );
+
+    assign alu_mask_2 = alu_mask_1 & ~(80'd1 << alu_idx_1);
+
+    age_priority_select alu_sel_2(
+        .ready_mask(alu_mask_2),
+        .age(iq_age),
+        .selected_idx(alu_idx_2),
+        .selected_valid(alu_valid_2)
+    );
+
+    // Complex ALU selector (select 2 oldest)
+    wire [6:0] calu_idx_0, calu_idx_1;
+    wire calu_valid_0, calu_valid_1;
+    wire [79:0] calu_mask_1;
+
+    age_priority_select calu_sel_0(
+        .ready_mask(ready_calu),
+        .age(iq_age),
+        .selected_idx(calu_idx_0),
+        .selected_valid(calu_valid_0)
+    );
+
+    assign calu_mask_1 = ready_calu & ~(80'd1 << calu_idx_0);
+
+    age_priority_select calu_sel_1(
+        .ready_mask(calu_mask_1),
+        .age(iq_age),
+        .selected_idx(calu_idx_1),
+        .selected_valid(calu_valid_1)
+    );
+
+    // Branch selector (select 1)
+    wire [6:0] branch_idx;
+    wire branch_valid;
+
+    age_priority_select branch_sel(
+        .ready_mask(ready_branch),
+        .age(iq_age),
+        .selected_idx(branch_idx),
+        .selected_valid(branch_valid)
+    );
+
+    // Load AGU selector (select 2 oldest)
+    wire [6:0] load_idx_0, load_idx_1;
+    wire load_valid_0, load_valid_1;
+    wire [79:0] load_mask_1;
+
+    age_priority_select load_sel_0(
+        .ready_mask(ready_load),
+        .age(iq_age),
+        .selected_idx(load_idx_0),
+        .selected_valid(load_valid_0)
+    );
+
+    assign load_mask_1 = ready_load & ~(80'd1 << load_idx_0);
+
+    age_priority_select load_sel_1(
+        .ready_mask(load_mask_1),
+        .age(iq_age),
+        .selected_idx(load_idx_1),
+        .selected_valid(load_valid_1)
+    );
+
+    // Store AGU selector (select 1)
+    wire [6:0] store_idx;
+    wire store_valid;
+
+    age_priority_select store_sel(
+        .ready_mask(ready_store),
+        .age(iq_age),
+        .selected_idx(store_idx),
+        .selected_valid(store_valid)
+    );
+
+    // FPU selector (select 1)
+    wire [6:0] fpu_idx;
+    wire fpu_valid;
+
+    age_priority_select fpu_sel(
+        .ready_mask(ready_fpu),
+        .age(iq_age),
+        .selected_idx(fpu_idx),
+        .selected_valid(fpu_valid)
+    );
+
+    // Output assignment
+    assign issue_valid[0] = alu_valid_0 & ~stall;
+    assign issue_valid[1] = alu_valid_1 & ~stall;
+    assign issue_valid[2] = alu_valid_2 & ~stall;
+    assign issue_valid[3] = calu_valid_0 & ~stall;
+    assign issue_valid[4] = calu_valid_1 & ~stall;
+    assign issue_valid[5] = branch_valid & ~stall;
+    assign issue_valid[6] = load_valid_0 & ~stall;
+    assign issue_valid[7] = load_valid_1 & ~stall;
+    assign issue_valid[8] = store_valid & ~stall;
+    assign issue_valid[9] = fpu_valid & ~stall;
+
+    assign issue_iq_idx_0 = alu_idx_0;
+    assign issue_iq_idx_1 = alu_idx_1;
+    assign issue_iq_idx_2 = alu_idx_2;
+    assign issue_iq_idx_3 = calu_idx_0;
+    assign issue_iq_idx_4 = calu_idx_1;
+    assign issue_iq_idx_5 = branch_idx;
+    assign issue_iq_idx_6 = load_idx_0;
+    assign issue_iq_idx_7 = load_idx_1;
+    assign issue_iq_idx_8 = store_idx;
+    assign issue_iq_idx_9 = fpu_idx;
+
+    // Generate IQ removal mask
+    generate for (i = 0; i < 80; i = i + 1) begin
+        assign iq_issue_mask[i] = ~stall & (
+            (issue_valid[0] & (alu_idx_0 == i[6:0])) |
+            (issue_valid[1] & (alu_idx_1 == i[6:0])) |
+            (issue_valid[2] & (alu_idx_2 == i[6:0])) |
+            (issue_valid[3] & (calu_idx_0 == i[6:0])) |
+            (issue_valid[4] & (calu_idx_1 == i[6:0])) |
+            (issue_valid[5] & (branch_idx == i[6:0])) |
+            (issue_valid[6] & (load_idx_0 == i[6:0])) |
+            (issue_valid[7] & (load_idx_1 == i[6:0])) |
+            (issue_valid[8] & (store_idx == i[6:0])) |
+            (issue_valid[9] & (fpu_idx == i[6:0]))
+        );
+    end endgenerate
+endmodule
+
+// Age-based priority selector
+// Selects oldest (highest age) ready entry from 80-entry mask
+module age_priority_select(
+    input [79:0] ready_mask,
+    input [559:0] age,           // 80 × 7 bits
+    output [6:0] selected_idx,
+    output selected_valid
+);
+    // Extract ages
+    wire [6:0] entry_age[79:0];
+    generate for (i = 0; i < 80; i = i + 1) begin
+        assign entry_age[i] = age[i*7 +: 7];
+    end endgenerate
+
+    // Find maximum age among ready entries
+    // Using tournament-style comparison tree
+
+    // Level 1: Compare pairs (40 winners)
+    wire [6:0] l1_age[39:0];
+    wire [6:0] l1_idx[39:0];
+    wire l1_valid[39:0];
+
+    generate for (i = 0; i < 40; i = i + 1) begin
+        wire a_ready = ready_mask[i*2];
+        wire b_ready = ready_mask[i*2 + 1];
+        wire [6:0] a_age = entry_age[i*2];
+        wire [6:0] b_age = entry_age[i*2 + 1];
+
+        wire a_wins = a_ready & (~b_ready | (a_age >= b_age));
+        assign l1_age[i] = a_wins ? a_age : b_age;
+        assign l1_idx[i] = a_wins ? (i*2) : (i*2 + 1);
+        assign l1_valid[i] = a_ready | b_ready;
+    end endgenerate
+
+    // Level 2: Compare pairs (20 winners)
+    wire [6:0] l2_age[19:0];
+    wire [6:0] l2_idx[19:0];
+    wire l2_valid[19:0];
+
+    generate for (i = 0; i < 20; i = i + 1) begin
+        wire a_valid = l1_valid[i*2];
+        wire b_valid = l1_valid[i*2 + 1];
+        wire [6:0] a_age = l1_age[i*2];
+        wire [6:0] b_age = l1_age[i*2 + 1];
+        wire [6:0] a_idx = l1_idx[i*2];
+        wire [6:0] b_idx = l1_idx[i*2 + 1];
+
+        wire a_wins = a_valid & (~b_valid | (a_age >= b_age));
+        assign l2_age[i] = a_wins ? a_age : b_age;
+        assign l2_idx[i] = a_wins ? a_idx : b_idx;
+        assign l2_valid[i] = a_valid | b_valid;
+    end endgenerate
+
+    // Level 3: Compare pairs (10 winners)
+    wire [6:0] l3_age[9:0];
+    wire [6:0] l3_idx[9:0];
+    wire l3_valid[9:0];
+
+    generate for (i = 0; i < 10; i = i + 1) begin
+        wire a_valid = l2_valid[i*2];
+        wire b_valid = l2_valid[i*2 + 1];
+        wire [6:0] a_age = l2_age[i*2];
+        wire [6:0] b_age = l2_age[i*2 + 1];
+        wire [6:0] a_idx = l2_idx[i*2];
+        wire [6:0] b_idx = l2_idx[i*2 + 1];
+
+        wire a_wins = a_valid & (~b_valid | (a_age >= b_age));
+        assign l3_age[i] = a_wins ? a_age : b_age;
+        assign l3_idx[i] = a_wins ? a_idx : b_idx;
+        assign l3_valid[i] = a_valid | b_valid;
+    end endgenerate
+
+    // Level 4: Compare pairs (5 winners)
+    wire [6:0] l4_age[4:0];
+    wire [6:0] l4_idx[4:0];
+    wire l4_valid[4:0];
+
+    generate for (i = 0; i < 5; i = i + 1) begin
+        wire a_valid = l3_valid[i*2];
+        wire b_valid = l3_valid[i*2 + 1];
+        wire [6:0] a_age = l3_age[i*2];
+        wire [6:0] b_age = l3_age[i*2 + 1];
+        wire [6:0] a_idx = l3_idx[i*2];
+        wire [6:0] b_idx = l3_idx[i*2 + 1];
+
+        wire a_wins = a_valid & (~b_valid | (a_age >= b_age));
+        assign l4_age[i] = a_wins ? a_age : b_age;
+        assign l4_idx[i] = a_wins ? a_idx : b_idx;
+        assign l4_valid[i] = a_valid | b_valid;
+    end endgenerate
+
+    // Level 5: Compare to get final 2-3
+    wire [6:0] l5_age[2:0];
+    wire [6:0] l5_idx[2:0];
+    wire l5_valid[2:0];
+
+    // Compare 0-1
+    wire l5_01_a_wins = l4_valid[0] & (~l4_valid[1] | (l4_age[0] >= l4_age[1]));
+    assign l5_age[0] = l5_01_a_wins ? l4_age[0] : l4_age[1];
+    assign l5_idx[0] = l5_01_a_wins ? l4_idx[0] : l4_idx[1];
+    assign l5_valid[0] = l4_valid[0] | l4_valid[1];
+
+    // Compare 2-3
+    wire l5_23_a_wins = l4_valid[2] & (~l4_valid[3] | (l4_age[2] >= l4_age[3]));
+    assign l5_age[1] = l5_23_a_wins ? l4_age[2] : l4_age[3];
+    assign l5_idx[1] = l5_23_a_wins ? l4_idx[2] : l4_idx[3];
+    assign l5_valid[1] = l4_valid[2] | l4_valid[3];
+
+    // Pass through 4
+    assign l5_age[2] = l4_age[4];
+    assign l5_idx[2] = l4_idx[4];
+    assign l5_valid[2] = l4_valid[4];
+
+    // Level 6: Final comparison
+    wire l6_01_a_wins = l5_valid[0] & (~l5_valid[1] | (l5_age[0] >= l5_age[1]));
+    wire [6:0] l6_01_age = l6_01_a_wins ? l5_age[0] : l5_age[1];
+    wire [6:0] l6_01_idx = l6_01_a_wins ? l5_idx[0] : l5_idx[1];
+    wire l6_01_valid = l5_valid[0] | l5_valid[1];
+
+    wire final_a_wins = l6_01_valid & (~l5_valid[2] | (l6_01_age >= l5_age[2]));
+    assign selected_idx = final_a_wins ? l6_01_idx : l5_idx[2];
+    assign selected_valid = l6_01_valid | l5_valid[2];
+endmodule
+
+// Wrapper module for cpu_core.igdl compatibility
+module issue_stage(
+    input clk,
+    input rst,
+    input stall,
+    input thread_id,
+    input [7:0] dispatch_valid,
+    input [1599:0] dispatch_uops,
+    input [55:0] dispatch_prs1,
+    input [55:0] dispatch_prs2,
+    input [55:0] dispatch_prd,
+    input [63:0] dispatch_rob_idx,
+    input [7:0] wb_valid,
+    input [55:0] wb_prd,
+    output [7:0] issue_valid,
+    output [1599:0] issue_uops,
+    output [55:0] issue_prs1,
+    output [55:0] issue_prs2,
+    output [55:0] issue_prd,
+    output [511:0] issue_rs1_data,
+    output [511:0] issue_rs2_data,
+    output [63:0] issue_rob_idx,
+    input flush
+);
+    // Extract source registers from dispatch (7 bits each)
+    wire [8:0] disp_src1_0 = {2'b0, dispatch_prs1[6:0]};
+    wire [8:0] disp_src1_1 = {2'b0, dispatch_prs1[13:7]};
+    wire [8:0] disp_src1_2 = {2'b0, dispatch_prs1[20:14]};
+    wire [8:0] disp_src1_3 = {2'b0, dispatch_prs1[27:21]};
+    wire [8:0] disp_src1_4 = {2'b0, dispatch_prs1[34:28]};
+    wire [8:0] disp_src1_5 = {2'b0, dispatch_prs1[41:35]};
+    wire [8:0] disp_src1_6 = {2'b0, dispatch_prs1[48:42]};
+    wire [8:0] disp_src1_7 = {2'b0, dispatch_prs1[55:49]};
+
+    wire [8:0] disp_src2_0 = {2'b0, dispatch_prs2[6:0]};
+    wire [8:0] disp_src2_1 = {2'b0, dispatch_prs2[13:7]};
+    wire [8:0] disp_src2_2 = {2'b0, dispatch_prs2[20:14]};
+    wire [8:0] disp_src2_3 = {2'b0, dispatch_prs2[27:21]};
+    wire [8:0] disp_src2_4 = {2'b0, dispatch_prs2[34:28]};
+    wire [8:0] disp_src2_5 = {2'b0, dispatch_prs2[41:35]};
+    wire [8:0] disp_src2_6 = {2'b0, dispatch_prs2[48:42]};
+    wire [8:0] disp_src2_7 = {2'b0, dispatch_prs2[55:49]};
+
+    wire [8:0] disp_dest_0 = {2'b0, dispatch_prd[6:0]};
+    wire [8:0] disp_dest_1 = {2'b0, dispatch_prd[13:7]};
+    wire [8:0] disp_dest_2 = {2'b0, dispatch_prd[20:14]};
+    wire [8:0] disp_dest_3 = {2'b0, dispatch_prd[27:21]};
+    wire [8:0] disp_dest_4 = {2'b0, dispatch_prd[34:28]};
+    wire [8:0] disp_dest_5 = {2'b0, dispatch_prd[41:35]};
+    wire [8:0] disp_dest_6 = {2'b0, dispatch_prd[48:42]};
+    wire [8:0] disp_dest_7 = {2'b0, dispatch_prd[55:49]};
+
+    // Calculate dispatch count
+    wire [3:0] disp_count = dispatch_valid[0] + dispatch_valid[1] + dispatch_valid[2] + dispatch_valid[3] +
+                            dispatch_valid[4] + dispatch_valid[5] + dispatch_valid[6] + dispatch_valid[7];
+
+    // Wakeup signals from writeback
+    wire [9:0] wakeup_valid_internal = {2'b0, wb_valid};
+    wire [8:0] wakeup_tag_0 = {2'b0, wb_prd[6:0]};
+    wire [8:0] wakeup_tag_1 = {2'b0, wb_prd[13:7]};
+    wire [8:0] wakeup_tag_2 = {2'b0, wb_prd[20:14]};
+    wire [8:0] wakeup_tag_3 = {2'b0, wb_prd[27:21]};
+    wire [8:0] wakeup_tag_4 = {2'b0, wb_prd[34:28]};
+    wire [8:0] wakeup_tag_5 = {2'b0, wb_prd[41:35]};
+    wire [8:0] wakeup_tag_6 = {2'b0, wb_prd[48:42]};
+    wire [8:0] wakeup_tag_7 = {2'b0, wb_prd[55:49]};
+
+    // Internal issue queue outputs
+    wire [9:0] iq_issue_valid;
+    wire [8:0] iq_src1_0, iq_src1_1, iq_src1_2, iq_src1_3, iq_src1_4;
+    wire [8:0] iq_src1_5, iq_src1_6, iq_src1_7, iq_src1_8, iq_src1_9;
+    wire [8:0] iq_src2_0, iq_src2_1, iq_src2_2, iq_src2_3, iq_src2_4;
+    wire [8:0] iq_src2_5, iq_src2_6, iq_src2_7, iq_src2_8, iq_src2_9;
+    wire [8:0] iq_dest_0, iq_dest_1, iq_dest_2, iq_dest_3, iq_dest_4;
+    wire [8:0] iq_dest_5, iq_dest_6, iq_dest_7, iq_dest_8, iq_dest_9;
+    wire [7:0] iq_rob_0, iq_rob_1, iq_rob_2, iq_rob_3, iq_rob_4;
+    wire [7:0] iq_rob_5, iq_rob_6, iq_rob_7, iq_rob_8, iq_rob_9;
+
+    // Instantiate issue queue
+    issue_queue iq(
+        .clk(clk),
+        .rst(rst),
+        .dispatch_count(disp_count & ~{4{stall | flush}}),
+        .dispatch_src1_0(disp_src1_0), .dispatch_src1_1(disp_src1_1),
+        .dispatch_src1_2(disp_src1_2), .dispatch_src1_3(disp_src1_3),
+        .dispatch_src1_4(disp_src1_4), .dispatch_src1_5(disp_src1_5),
+        .dispatch_src1_6(disp_src1_6), .dispatch_src1_7(disp_src1_7),
+        .dispatch_src2_0(disp_src2_0), .dispatch_src2_1(disp_src2_1),
+        .dispatch_src2_2(disp_src2_2), .dispatch_src2_3(disp_src2_3),
+        .dispatch_src2_4(disp_src2_4), .dispatch_src2_5(disp_src2_5),
+        .dispatch_src2_6(disp_src2_6), .dispatch_src2_7(disp_src2_7),
+        .dispatch_src3_0(9'd0), .dispatch_src3_1(9'd0),
+        .dispatch_src3_2(9'd0), .dispatch_src3_3(9'd0),
+        .dispatch_src3_4(9'd0), .dispatch_src3_5(9'd0),
+        .dispatch_src3_6(9'd0), .dispatch_src3_7(9'd0),
+        .dispatch_src1_ready(8'hFF),
+        .dispatch_src2_ready(8'hFF),
+        .dispatch_src3_ready(8'hFF),
+        .dispatch_dest_0(disp_dest_0), .dispatch_dest_1(disp_dest_1),
+        .dispatch_dest_2(disp_dest_2), .dispatch_dest_3(disp_dest_3),
+        .dispatch_dest_4(disp_dest_4), .dispatch_dest_5(disp_dest_5),
+        .dispatch_dest_6(disp_dest_6), .dispatch_dest_7(disp_dest_7),
+        .dispatch_rob_0(dispatch_rob_idx[7:0]), .dispatch_rob_1(dispatch_rob_idx[15:8]),
+        .dispatch_rob_2(dispatch_rob_idx[23:16]), .dispatch_rob_3(dispatch_rob_idx[31:24]),
+        .dispatch_rob_4(dispatch_rob_idx[39:32]), .dispatch_rob_5(dispatch_rob_idx[47:40]),
+        .dispatch_rob_6(dispatch_rob_idx[55:48]), .dispatch_rob_7(dispatch_rob_idx[63:56]),
+        .dispatch_eu_0(4'd0), .dispatch_eu_1(4'd0), .dispatch_eu_2(4'd0), .dispatch_eu_3(4'd0),
+        .dispatch_eu_4(4'd0), .dispatch_eu_5(4'd0), .dispatch_eu_6(4'd0), .dispatch_eu_7(4'd0),
+        .dispatch_op_0(6'd0), .dispatch_op_1(6'd0), .dispatch_op_2(6'd0), .dispatch_op_3(6'd0),
+        .dispatch_op_4(6'd0), .dispatch_op_5(6'd0), .dispatch_op_6(6'd0), .dispatch_op_7(6'd0),
+        .dispatch_imm_0(64'd0), .dispatch_imm_1(64'd0), .dispatch_imm_2(64'd0), .dispatch_imm_3(64'd0),
+        .dispatch_imm_4(64'd0), .dispatch_imm_5(64'd0), .dispatch_imm_6(64'd0), .dispatch_imm_7(64'd0),
+        .actual_dispatch(),
+        .iq_full(),
+        .wakeup_valid(wakeup_valid_internal),
+        .wakeup_tag_0(wakeup_tag_0), .wakeup_tag_1(wakeup_tag_1),
+        .wakeup_tag_2(wakeup_tag_2), .wakeup_tag_3(wakeup_tag_3),
+        .wakeup_tag_4(wakeup_tag_4), .wakeup_tag_5(wakeup_tag_5),
+        .wakeup_tag_6(wakeup_tag_6), .wakeup_tag_7(wakeup_tag_7),
+        .wakeup_tag_8(9'd0), .wakeup_tag_9(9'd0),
+        .issue_valid(iq_issue_valid),
+        .issue_src1_0(iq_src1_0), .issue_src1_1(iq_src1_1), .issue_src1_2(iq_src1_2),
+        .issue_src1_3(iq_src1_3), .issue_src1_4(iq_src1_4), .issue_src1_5(iq_src1_5),
+        .issue_src1_6(iq_src1_6), .issue_src1_7(iq_src1_7), .issue_src1_8(), .issue_src1_9(),
+        .issue_src2_0(iq_src2_0), .issue_src2_1(iq_src2_1), .issue_src2_2(iq_src2_2),
+        .issue_src2_3(iq_src2_3), .issue_src2_4(iq_src2_4), .issue_src2_5(iq_src2_5),
+        .issue_src2_6(iq_src2_6), .issue_src2_7(iq_src2_7), .issue_src2_8(), .issue_src2_9(),
+        .issue_src3_0(), .issue_src3_1(), .issue_src3_2(), .issue_src3_3(), .issue_src3_4(),
+        .issue_src3_5(), .issue_src3_6(), .issue_src3_7(), .issue_src3_8(), .issue_src3_9(),
+        .issue_dest_0(iq_dest_0), .issue_dest_1(iq_dest_1), .issue_dest_2(iq_dest_2),
+        .issue_dest_3(iq_dest_3), .issue_dest_4(iq_dest_4), .issue_dest_5(iq_dest_5),
+        .issue_dest_6(iq_dest_6), .issue_dest_7(iq_dest_7), .issue_dest_8(), .issue_dest_9(),
+        .issue_rob_0(iq_rob_0), .issue_rob_1(iq_rob_1), .issue_rob_2(iq_rob_2),
+        .issue_rob_3(iq_rob_3), .issue_rob_4(iq_rob_4), .issue_rob_5(iq_rob_5),
+        .issue_rob_6(iq_rob_6), .issue_rob_7(iq_rob_7), .issue_rob_8(), .issue_rob_9(),
+        .issue_op_0(), .issue_op_1(), .issue_op_2(), .issue_op_3(), .issue_op_4(),
+        .issue_op_5(), .issue_op_6(), .issue_op_7(), .issue_op_8(), .issue_op_9(),
+        .issue_imm_0(), .issue_imm_1(), .issue_imm_2(), .issue_imm_3(), .issue_imm_4(),
+        .issue_imm_5(), .issue_imm_6(), .issue_imm_7(), .issue_imm_8(), .issue_imm_9(),
+        .flush(flush)
+    );
+
+    // Map outputs
+    assign issue_valid = iq_issue_valid[7:0];
+    assign issue_uops = dispatch_uops;  // Pass through (would need proper tracking)
+    assign issue_prs1 = {iq_src1_7[6:0], iq_src1_6[6:0], iq_src1_5[6:0], iq_src1_4[6:0],
+                         iq_src1_3[6:0], iq_src1_2[6:0], iq_src1_1[6:0], iq_src1_0[6:0]};
+    assign issue_prs2 = {iq_src2_7[6:0], iq_src2_6[6:0], iq_src2_5[6:0], iq_src2_4[6:0],
+                         iq_src2_3[6:0], iq_src2_2[6:0], iq_src2_1[6:0], iq_src2_0[6:0]};
+    assign issue_prd = {iq_dest_7[6:0], iq_dest_6[6:0], iq_dest_5[6:0], iq_dest_4[6:0],
+                        iq_dest_3[6:0], iq_dest_2[6:0], iq_dest_1[6:0], iq_dest_0[6:0]};
+    assign issue_rob_idx = {iq_rob_7, iq_rob_6, iq_rob_5, iq_rob_4,
+                            iq_rob_3, iq_rob_2, iq_rob_1, iq_rob_0};
+
+    // Stub data outputs (would come from PRF bypass)
+    assign issue_rs1_data = 512'd0;
+    assign issue_rs2_data = 512'd0;
+endmodule

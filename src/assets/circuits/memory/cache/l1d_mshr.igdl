@@ -1,0 +1,480 @@
+// ABOUTME: L1 Data Cache Miss Status Handling Registers per spec Section 5.2.
+// ABOUTME: 16 entries for non-blocking cache, dependency tracking, ~50K gates.
+
+// MSHR entry with dependency tracking
+module l1d_mshr_entry(
+    input clk,
+    input rst,
+
+    // Entry state
+    output valid,
+    output [1:0] state,        // 00=Free, 01=Pending, 10=Filling, 11=Complete
+    output [63:0] addr,        // Line-aligned physical address
+    output [6:0] set_idx,
+    output [2:0] way,
+    output is_store,           // Request was a store
+    output thread_id,
+    output [6:0] lq_idx,       // Load queue index (for loads)
+    output [5:0] sq_idx,       // Store queue index (for stores)
+
+    // Waiter tracking (up to 4 waiters)
+    output [3:0] waiter_valid,
+    output [6:0] waiter_lq[3:0],
+    output [5:0] waiter_offset[3:0],
+    output [2:0] waiter_size[3:0],
+
+    // Allocate
+    input allocate,
+    input [63:0] alloc_addr,
+    input [6:0] alloc_set,
+    input [2:0] alloc_way,
+    input alloc_is_store,
+    input alloc_thread,
+    input [6:0] alloc_lq,
+    input [5:0] alloc_sq,
+    input [5:0] alloc_offset,
+    input [2:0] alloc_size,
+
+    // Add waiter (merge)
+    input add_waiter,
+    input [6:0] waiter_new_lq,
+    input [5:0] waiter_new_offset,
+    input [2:0] waiter_new_size,
+
+    // State transitions
+    input start_fill,
+    input fill_complete,
+
+    // Deallocate
+    input deallocate
+);
+    // State register
+    wire [1:0] state_reg;
+    wire [1:0] next_state = deallocate ? 2'b00 :
+                           fill_complete ? 2'b11 :
+                           start_fill ? 2'b10 :
+                           allocate ? 2'b01 :
+                           state_reg;
+
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        dff state_ff(.d(next_state[bit]), .clk(clk), .q(state_reg[bit]), .qn());
+    end endgenerate
+
+    assign state = state_reg;
+    assign valid = (state_reg != 2'b00);
+
+    // Address (64 bits)
+    wire [63:0] addr_reg;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d = allocate ? alloc_addr[bit] : addr_reg[bit];
+        dff addr_ff(.d(d), .clk(clk), .q(addr_reg[bit]), .qn());
+    end endgenerate
+    assign addr = addr_reg;
+
+    // Set index (7 bits)
+    wire [6:0] set_reg;
+    generate for (bit = 0; bit < 7; bit = bit + 1) begin
+        wire d = allocate ? alloc_set[bit] : set_reg[bit];
+        dff set_ff(.d(d), .clk(clk), .q(set_reg[bit]), .qn());
+    end endgenerate
+    assign set_idx = set_reg;
+
+    // Way (3 bits)
+    wire [2:0] way_reg;
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        wire d = allocate ? alloc_way[bit] : way_reg[bit];
+        dff way_ff(.d(d), .clk(clk), .q(way_reg[bit]), .qn());
+    end endgenerate
+    assign way = way_reg;
+
+    // Is store flag
+    wire is_store_reg;
+    wire d_store = allocate ? alloc_is_store : is_store_reg;
+    dff store_ff(.d(d_store), .clk(clk), .q(is_store_reg), .qn());
+    assign is_store = is_store_reg;
+
+    // Thread ID
+    wire thread_reg;
+    wire d_thread = allocate ? alloc_thread : thread_reg;
+    dff thread_ff(.d(d_thread), .clk(clk), .q(thread_reg), .qn());
+    assign thread_id = thread_reg;
+
+    // LQ index
+    wire [6:0] lq_reg;
+    generate for (bit = 0; bit < 7; bit = bit + 1) begin
+        wire d = allocate ? alloc_lq[bit] : lq_reg[bit];
+        dff lq_ff(.d(d), .clk(clk), .q(lq_reg[bit]), .qn());
+    end endgenerate
+    assign lq_idx = lq_reg;
+
+    // SQ index
+    wire [5:0] sq_reg;
+    generate for (bit = 0; bit < 6; bit = bit + 1) begin
+        wire d = allocate ? alloc_sq[bit] : sq_reg[bit];
+        dff sq_ff(.d(d), .clk(clk), .q(sq_reg[bit]), .qn());
+    end endgenerate
+    assign sq_idx = sq_reg;
+
+    // Waiter tracking (4 slots)
+    wire [3:0] waiter_v_reg;
+    wire [6:0] waiter_lq_reg[3:0];
+    wire [5:0] waiter_off_reg[3:0];
+    wire [2:0] waiter_sz_reg[3:0];
+
+    // Find first free waiter slot
+    wire [1:0] free_slot = ~waiter_v_reg[0] ? 2'd0 :
+                          ~waiter_v_reg[1] ? 2'd1 :
+                          ~waiter_v_reg[2] ? 2'd2 : 2'd3;
+
+    generate for (w = 0; w < 4; w = w + 1) begin
+        // First waiter is set on allocate
+        wire is_first = (w == 0);
+        wire set_on_alloc = is_first & allocate & ~alloc_is_store;
+        wire set_on_add = add_waiter & (free_slot == w) & ~waiter_v_reg[w];
+        wire clear = deallocate | allocate;
+
+        wire v_next = clear ? (set_on_alloc ? 1'b1 : 1'b0) :
+                     set_on_add ? 1'b1 : waiter_v_reg[w];
+        dff wv_ff(.d(v_next), .clk(clk), .q(waiter_v_reg[w]), .qn());
+        assign waiter_valid[w] = waiter_v_reg[w];
+
+        generate for (bit = 0; bit < 7; bit = bit + 1) begin
+            wire d = set_on_alloc ? alloc_lq[bit] :
+                    set_on_add ? waiter_new_lq[bit] : waiter_lq_reg[w][bit];
+            dff wl_ff(.d(d), .clk(clk), .q(waiter_lq_reg[w][bit]), .qn());
+        end endgenerate
+        assign waiter_lq[w] = waiter_lq_reg[w];
+
+        generate for (bit = 0; bit < 6; bit = bit + 1) begin
+            wire d = set_on_alloc ? alloc_offset[bit] :
+                    set_on_add ? waiter_new_offset[bit] : waiter_off_reg[w][bit];
+            dff wo_ff(.d(d), .clk(clk), .q(waiter_off_reg[w][bit]), .qn());
+        end endgenerate
+        assign waiter_offset[w] = waiter_off_reg[w];
+
+        generate for (bit = 0; bit < 3; bit = bit + 1) begin
+            wire d = set_on_alloc ? alloc_size[bit] :
+                    set_on_add ? waiter_new_size[bit] : waiter_sz_reg[w][bit];
+            dff ws_ff(.d(d), .clk(clk), .q(waiter_sz_reg[w][bit]), .qn());
+        end endgenerate
+        assign waiter_size[w] = waiter_sz_reg[w];
+    end endgenerate
+endmodule
+
+// MSHR CAM for address matching
+module l1d_mshr_cam(
+    input [63:0] lookup_addr,
+    input [15:0] entry_valid,
+    input [63:0] entry_addr[15:0],
+    output hit,
+    output [3:0] hit_idx
+);
+    wire [15:0] addr_match;
+    generate for (i = 0; i < 16; i = i + 1) begin
+        assign addr_match[i] = entry_valid[i] &
+                              (entry_addr[i][63:6] == lookup_addr[63:6]);
+    end endgenerate
+
+    assign hit = |addr_match;
+    assign hit_idx = addr_match[0] ? 4'd0 : addr_match[1] ? 4'd1 :
+                    addr_match[2] ? 4'd2 : addr_match[3] ? 4'd3 :
+                    addr_match[4] ? 4'd4 : addr_match[5] ? 4'd5 :
+                    addr_match[6] ? 4'd6 : addr_match[7] ? 4'd7 :
+                    addr_match[8] ? 4'd8 : addr_match[9] ? 4'd9 :
+                    addr_match[10] ? 4'd10 : addr_match[11] ? 4'd11 :
+                    addr_match[12] ? 4'd12 : addr_match[13] ? 4'd13 :
+                    addr_match[14] ? 4'd14 : addr_match[15] ? 4'd15 : 4'd0;
+endmodule
+
+// Free entry selector
+module l1d_mshr_free_sel(
+    input [15:0] entry_valid,
+    output has_free,
+    output [3:0] free_idx
+);
+    assign has_free = ~(&entry_valid);
+    assign free_idx = ~entry_valid[0] ? 4'd0 : ~entry_valid[1] ? 4'd1 :
+                     ~entry_valid[2] ? 4'd2 : ~entry_valid[3] ? 4'd3 :
+                     ~entry_valid[4] ? 4'd4 : ~entry_valid[5] ? 4'd5 :
+                     ~entry_valid[6] ? 4'd6 : ~entry_valid[7] ? 4'd7 :
+                     ~entry_valid[8] ? 4'd8 : ~entry_valid[9] ? 4'd9 :
+                     ~entry_valid[10] ? 4'd10 : ~entry_valid[11] ? 4'd11 :
+                     ~entry_valid[12] ? 4'd12 : ~entry_valid[13] ? 4'd13 :
+                     ~entry_valid[14] ? 4'd14 : 4'd15;
+endmodule
+
+// Complete L1D MSHR (16 entries)
+module l1d_mshr(
+    input clk,
+    input rst,
+
+    // Miss request interface (2 load ports)
+    input miss_valid_0,
+    input [63:0] miss_addr_0,
+    input [6:0] miss_set_0,
+    input [2:0] miss_way_0,
+    input miss_thread_0,
+    input [6:0] miss_lq_0,
+    input [5:0] miss_offset_0,
+    input [2:0] miss_size_0,
+
+    input miss_valid_1,
+    input [63:0] miss_addr_1,
+    input [6:0] miss_set_1,
+    input [2:0] miss_way_1,
+    input miss_thread_1,
+    input [6:0] miss_lq_1,
+    input [5:0] miss_offset_1,
+    input [2:0] miss_size_1,
+
+    // Store miss interface
+    input store_miss_valid,
+    input [63:0] store_miss_addr,
+    input [6:0] store_miss_set,
+    input [2:0] store_miss_way,
+    input store_miss_thread,
+    input [5:0] store_miss_sq,
+
+    // Allocation results
+    output miss_accepted_0,
+    output miss_merged_0,
+    output [3:0] miss_mshr_0,
+
+    output miss_accepted_1,
+    output miss_merged_1,
+    output [3:0] miss_mshr_1,
+
+    output store_miss_accepted,
+    output [3:0] store_miss_mshr,
+
+    output mshr_full,
+
+    // L2 request interface
+    output l2_req_valid,
+    output [63:0] l2_req_addr,
+    output l2_req_is_store,
+    output [3:0] l2_req_mshr_idx,
+
+    // L2 response interface
+    input l2_resp_valid,
+    input [3:0] l2_resp_mshr_idx,
+    input l2_resp_start,
+    input l2_resp_complete,
+
+    // Fill complete (after cache write)
+    input fill_write_complete,
+    input [3:0] fill_mshr_idx,
+
+    // Wakeup interface (notify waiting loads)
+    output [3:0] wakeup_valid,
+    output [6:0] wakeup_lq[3:0],
+    output [63:0] wakeup_data[3:0],
+
+    // Entry state (for debugging/status)
+    output [15:0] entry_valid,
+    output [1:0] entry_state[15:0],
+
+    // Flush interface
+    input flush,
+    input flush_thread
+);
+    // Entry storage
+    wire [15:0] valid_bits;
+    wire [1:0] states[15:0];
+    wire [63:0] addrs[15:0];
+    wire [6:0] sets[15:0];
+    wire [2:0] ways[15:0];
+    wire [15:0] is_stores;
+    wire [15:0] threads;
+    wire [6:0] lqs[15:0];
+    wire [5:0] sqs[15:0];
+    wire [3:0] waiter_valids[15:0];
+    wire [6:0] waiter_lqs[15:0][3:0];
+    wire [5:0] waiter_offsets[15:0][3:0];
+    wire [2:0] waiter_sizes[15:0][3:0];
+
+    // CAM lookup for both ports
+    wire cam_hit_0, cam_hit_1, cam_hit_store;
+    wire [3:0] cam_idx_0, cam_idx_1, cam_idx_store;
+
+    l1d_mshr_cam cam_0(
+        .lookup_addr(miss_addr_0),
+        .entry_valid(valid_bits),
+        .entry_addr(addrs),
+        .hit(cam_hit_0),
+        .hit_idx(cam_idx_0)
+    );
+
+    l1d_mshr_cam cam_1(
+        .lookup_addr(miss_addr_1),
+        .entry_valid(valid_bits),
+        .entry_addr(addrs),
+        .hit(cam_hit_1),
+        .hit_idx(cam_idx_1)
+    );
+
+    l1d_mshr_cam cam_store(
+        .lookup_addr(store_miss_addr),
+        .entry_valid(valid_bits),
+        .entry_addr(addrs),
+        .hit(cam_hit_store),
+        .hit_idx(cam_idx_store)
+    );
+
+    // Free entry selection
+    wire has_free;
+    wire [3:0] free_idx;
+
+    l1d_mshr_free_sel free_sel(
+        .entry_valid(valid_bits),
+        .has_free(has_free),
+        .free_idx(free_idx)
+    );
+
+    // Allocation arbitration (port 0 has priority)
+    wire do_alloc_0 = miss_valid_0 & ~cam_hit_0 & has_free;
+    wire [3:0] alloc_idx_0 = free_idx;
+
+    // Port 1 can allocate if different entry free
+    wire [15:0] valid_after_0 = valid_bits | (do_alloc_0 ? (16'b1 << free_idx) : 16'b0);
+    wire has_free_1 = ~(&valid_after_0);
+    wire [3:0] free_idx_1 = ~valid_after_0[0] ? 4'd0 : ~valid_after_0[1] ? 4'd1 :
+                           ~valid_after_0[2] ? 4'd2 : ~valid_after_0[3] ? 4'd3 :
+                           ~valid_after_0[4] ? 4'd4 : ~valid_after_0[5] ? 4'd5 :
+                           ~valid_after_0[6] ? 4'd6 : ~valid_after_0[7] ? 4'd7 :
+                           ~valid_after_0[8] ? 4'd8 : ~valid_after_0[9] ? 4'd9 :
+                           ~valid_after_0[10] ? 4'd10 : ~valid_after_0[11] ? 4'd11 :
+                           ~valid_after_0[12] ? 4'd12 : ~valid_after_0[13] ? 4'd13 :
+                           ~valid_after_0[14] ? 4'd14 : 4'd15;
+
+    wire do_alloc_1 = miss_valid_1 & ~cam_hit_1 & has_free_1;
+    wire [3:0] alloc_idx_1 = free_idx_1;
+
+    // Store miss
+    wire [15:0] valid_after_01 = valid_after_0 | (do_alloc_1 ? (16'b1 << free_idx_1) : 16'b0);
+    wire has_free_s = ~(&valid_after_01);
+    wire [3:0] free_idx_s;  // Simplified
+    wire do_alloc_store = store_miss_valid & ~cam_hit_store & has_free_s;
+
+    // Merge with existing
+    wire do_merge_0 = miss_valid_0 & cam_hit_0;
+    wire do_merge_1 = miss_valid_1 & cam_hit_1;
+
+    assign miss_accepted_0 = do_alloc_0;
+    assign miss_merged_0 = do_merge_0;
+    assign miss_mshr_0 = do_alloc_0 ? alloc_idx_0 : cam_idx_0;
+
+    assign miss_accepted_1 = do_alloc_1;
+    assign miss_merged_1 = do_merge_1;
+    assign miss_mshr_1 = do_alloc_1 ? alloc_idx_1 : cam_idx_1;
+
+    assign store_miss_accepted = do_alloc_store;
+    assign store_miss_mshr = free_idx;  // Simplified
+
+    assign mshr_full = ~has_free;
+
+    // Entry instantiation
+    generate for (i = 0; i < 16; i = i + 1) begin
+        wire entry_alloc_0 = do_alloc_0 & (alloc_idx_0 == i);
+        wire entry_alloc_1 = do_alloc_1 & (alloc_idx_1 == i);
+        wire entry_alloc_s = do_alloc_store & (free_idx == i);
+        wire entry_alloc = entry_alloc_0 | entry_alloc_1 | entry_alloc_s;
+
+        wire entry_merge_0 = do_merge_0 & (cam_idx_0 == i);
+        wire entry_merge_1 = do_merge_1 & (cam_idx_1 == i);
+        wire entry_merge = entry_merge_0 | entry_merge_1;
+
+        wire entry_start = l2_resp_valid & l2_resp_start & (l2_resp_mshr_idx == i);
+        wire entry_complete = l2_resp_valid & l2_resp_complete & (l2_resp_mshr_idx == i);
+        wire entry_dealloc = fill_write_complete & (fill_mshr_idx == i);
+        wire entry_flush = flush & (threads[i] == flush_thread);
+
+        // Select allocation source
+        wire [63:0] sel_addr = entry_alloc_0 ? miss_addr_0 :
+                              entry_alloc_1 ? miss_addr_1 : store_miss_addr;
+        wire [6:0] sel_set = entry_alloc_0 ? miss_set_0 :
+                            entry_alloc_1 ? miss_set_1 : store_miss_set;
+        wire [2:0] sel_way = entry_alloc_0 ? miss_way_0 :
+                            entry_alloc_1 ? miss_way_1 : store_miss_way;
+        wire sel_is_store = entry_alloc_s;
+        wire sel_thread = entry_alloc_0 ? miss_thread_0 :
+                         entry_alloc_1 ? miss_thread_1 : store_miss_thread;
+        wire [6:0] sel_lq = entry_alloc_0 ? miss_lq_0 : miss_lq_1;
+        wire [5:0] sel_sq = store_miss_sq;
+        wire [5:0] sel_offset = entry_alloc_0 ? miss_offset_0 : miss_offset_1;
+        wire [2:0] sel_size = entry_alloc_0 ? miss_size_0 : miss_size_1;
+
+        // Waiter add
+        wire [6:0] merge_lq = entry_merge_0 ? miss_lq_0 : miss_lq_1;
+        wire [5:0] merge_off = entry_merge_0 ? miss_offset_0 : miss_offset_1;
+        wire [2:0] merge_sz = entry_merge_0 ? miss_size_0 : miss_size_1;
+
+        l1d_mshr_entry entry(
+            .clk(clk),
+            .rst(rst | entry_flush),
+            .valid(valid_bits[i]),
+            .state(states[i]),
+            .addr(addrs[i]),
+            .set_idx(sets[i]),
+            .way(ways[i]),
+            .is_store(is_stores[i]),
+            .thread_id(threads[i]),
+            .lq_idx(lqs[i]),
+            .sq_idx(sqs[i]),
+            .waiter_valid(waiter_valids[i]),
+            .waiter_lq(waiter_lqs[i]),
+            .waiter_offset(waiter_offsets[i]),
+            .waiter_size(waiter_sizes[i]),
+            .allocate(entry_alloc),
+            .alloc_addr(sel_addr),
+            .alloc_set(sel_set),
+            .alloc_way(sel_way),
+            .alloc_is_store(sel_is_store),
+            .alloc_thread(sel_thread),
+            .alloc_lq(sel_lq),
+            .alloc_sq(sel_sq),
+            .alloc_offset(sel_offset),
+            .alloc_size(sel_size),
+            .add_waiter(entry_merge),
+            .waiter_new_lq(merge_lq),
+            .waiter_new_offset(merge_off),
+            .waiter_new_size(merge_sz),
+            .start_fill(entry_start),
+            .fill_complete(entry_complete),
+            .deallocate(entry_dealloc)
+        );
+
+        assign entry_valid[i] = valid_bits[i];
+        assign entry_state[i] = states[i];
+    end endgenerate
+
+    // L2 request generation
+    wire [15:0] pending_mask;
+    generate for (i = 0; i < 16; i = i + 1) begin
+        assign pending_mask[i] = valid_bits[i] & (states[i] == 2'b01);
+    end endgenerate
+
+    wire [3:0] req_idx = pending_mask[0] ? 4'd0 : pending_mask[1] ? 4'd1 :
+                        pending_mask[2] ? 4'd2 : pending_mask[3] ? 4'd3 :
+                        pending_mask[4] ? 4'd4 : pending_mask[5] ? 4'd5 :
+                        pending_mask[6] ? 4'd6 : pending_mask[7] ? 4'd7 :
+                        pending_mask[8] ? 4'd8 : pending_mask[9] ? 4'd9 :
+                        pending_mask[10] ? 4'd10 : pending_mask[11] ? 4'd11 :
+                        pending_mask[12] ? 4'd12 : pending_mask[13] ? 4'd13 :
+                        pending_mask[14] ? 4'd14 : 4'd15;
+
+    assign l2_req_valid = |pending_mask;
+    assign l2_req_addr = addrs[req_idx];
+    assign l2_req_is_store = is_stores[req_idx];
+    assign l2_req_mshr_idx = req_idx;
+
+    // Wakeup generation (simplified - wakes up all waiters when complete)
+    wire wakeup_mshr_valid = l2_resp_valid & l2_resp_complete;
+    wire [3:0] wakeup_mshr = l2_resp_mshr_idx;
+
+    assign wakeup_valid = wakeup_mshr_valid ? waiter_valids[wakeup_mshr] : 4'b0;
+    generate for (w = 0; w < 4; w = w + 1) begin
+        assign wakeup_lq[w] = waiter_lqs[wakeup_mshr][w];
+        assign wakeup_data[w] = 64'd0;  // Data would come from fill buffer
+    end endgenerate
+endmodule

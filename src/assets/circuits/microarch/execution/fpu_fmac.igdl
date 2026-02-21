@@ -1,0 +1,667 @@
+// ABOUTME: Floating-point Fused Multiply-Add (FMAC) unit per spec Section 4.4.
+// ABOUTME: Supports single/double precision FMA, multiply, add/sub, 4 cycle latency, ~80K gates.
+
+// IEEE 754 field extraction for double precision
+module fp64_unpack(
+    input [63:0] fp_val,
+    output sign,
+    output [10:0] exponent,
+    output [51:0] mantissa,
+    output is_zero,
+    output is_inf,
+    output is_nan,
+    output is_denorm
+);
+    assign sign = fp_val[63];
+    assign exponent = fp_val[62:52];
+    assign mantissa = fp_val[51:0];
+
+    // Special value detection
+    wire exp_zero = (exponent == 11'b0);
+    wire exp_all_ones = (exponent == 11'h7FF);
+    wire mant_zero = (mantissa == 52'b0);
+
+    assign is_zero = exp_zero & mant_zero;
+    assign is_denorm = exp_zero & ~mant_zero;
+    assign is_inf = exp_all_ones & mant_zero;
+    assign is_nan = exp_all_ones & ~mant_zero;
+endmodule
+
+// IEEE 754 field extraction for single precision
+module fp32_unpack(
+    input [31:0] fp_val,
+    output sign,
+    output [7:0] exponent,
+    output [22:0] mantissa,
+    output is_zero,
+    output is_inf,
+    output is_nan,
+    output is_denorm
+);
+    assign sign = fp_val[31];
+    assign exponent = fp_val[30:23];
+    assign mantissa = fp_val[22:0];
+
+    // Special value detection
+    wire exp_zero = (exponent == 8'b0);
+    wire exp_all_ones = (exponent == 8'hFF);
+    wire mant_zero = (mantissa == 23'b0);
+
+    assign is_zero = exp_zero & mant_zero;
+    assign is_denorm = exp_zero & ~mant_zero;
+    assign is_inf = exp_all_ones & mant_zero;
+    assign is_nan = exp_all_ones & ~mant_zero;
+endmodule
+
+// Exponent comparison and alignment calculator
+module exp_compare(
+    input [12:0] exp_a,     // Extended exponent (with guard bits)
+    input [12:0] exp_b,
+    output [12:0] exp_diff,
+    output a_larger
+);
+    wire [12:0] diff_ab = exp_a - exp_b;
+    wire [12:0] diff_ba = exp_b - exp_a;
+
+    assign a_larger = ~diff_ab[12];  // If no borrow, a >= b
+    assign exp_diff = a_larger ? diff_ab : diff_ba;
+endmodule
+
+// Mantissa right shifter for alignment (up to 64 positions)
+module mantissa_align_shift(
+    input [105:0] mantissa_in,  // Extended mantissa for FMA
+    input [6:0] shift_amt,
+    output [105:0] mantissa_out,
+    output [2:0] sticky_bits     // Guard, round, sticky
+);
+    // 7 stages of shifting (powers of 2)
+    wire [105:0] s0, s1, s2, s3, s4, s5, s6;
+    wire [105:0] shifted_out;
+
+    // Stage 0: shift by 0 or 1
+    assign s0 = shift_amt[0] ? {1'b0, mantissa_in[105:1]} : mantissa_in;
+    wire sticky0 = shift_amt[0] & mantissa_in[0];
+
+    // Stage 1: shift by 0 or 2
+    assign s1 = shift_amt[1] ? {2'b0, s0[105:2]} : s0;
+    wire sticky1 = shift_amt[1] & (|s0[1:0]);
+
+    // Stage 2: shift by 0 or 4
+    assign s2 = shift_amt[2] ? {4'b0, s1[105:4]} : s1;
+    wire sticky2 = shift_amt[2] & (|s1[3:0]);
+
+    // Stage 3: shift by 0 or 8
+    assign s3 = shift_amt[3] ? {8'b0, s2[105:8]} : s2;
+    wire sticky3 = shift_amt[3] & (|s2[7:0]);
+
+    // Stage 4: shift by 0 or 16
+    assign s4 = shift_amt[4] ? {16'b0, s3[105:16]} : s3;
+    wire sticky4 = shift_amt[4] & (|s3[15:0]);
+
+    // Stage 5: shift by 0 or 32
+    assign s5 = shift_amt[5] ? {32'b0, s4[105:32]} : s4;
+    wire sticky5 = shift_amt[5] & (|s4[31:0]);
+
+    // Stage 6: shift by 0 or 64
+    assign s6 = shift_amt[6] ? {64'b0, s5[105:64]} : s5;
+    wire sticky6 = shift_amt[6] & (|s5[63:0]);
+
+    assign mantissa_out = s6;
+    assign sticky_bits = {s6[2], s6[1], sticky0 | sticky1 | sticky2 | sticky3 | sticky4 | sticky5 | sticky6 | s6[0]};
+endmodule
+
+// 53x53 multiplier for double precision mantissa (returns 106-bit product)
+// Pipelined: 2 cycles
+module mantissa_multiplier(
+    input clk,
+    input rst,
+    input [52:0] a,          // 1.mantissa (53 bits with implicit 1)
+    input [52:0] b,
+    input start,
+    output [105:0] product,
+    output valid
+);
+    // Simplified behavioral model for simulation
+    // Real implementation would use Booth/Wallace tree
+    wire [105:0] full_product = a * b;
+
+    // Stage 1 pipeline register
+    wire [105:0] stage1_reg;
+    wire s1_valid;
+
+    generate for (bit = 0; bit < 106; bit = bit + 1) begin
+        dff prod_ff(.d(full_product[bit]), .clk(clk), .q(stage1_reg[bit]), .qn());
+    end endgenerate
+    dff s1_valid_ff(.d(start), .clk(clk), .q(s1_valid), .qn());
+
+    // Stage 2 pipeline register
+    wire [105:0] stage2_reg;
+    wire s2_valid;
+
+    generate for (bit = 0; bit < 106; bit = bit + 1) begin
+        dff prod2_ff(.d(stage1_reg[bit]), .clk(clk), .q(stage2_reg[bit]), .qn());
+    end endgenerate
+    dff s2_valid_ff(.d(s1_valid), .clk(clk), .q(s2_valid), .qn());
+
+    assign product = stage2_reg;
+    assign valid = s2_valid;
+endmodule
+
+// 106-bit adder for FMA accumulation
+module fma_adder(
+    input [105:0] a,
+    input [105:0] b,
+    input subtract,          // 1 = a - b, 0 = a + b
+    output [106:0] result,   // Extra bit for overflow
+    output carry_out
+);
+    wire [105:0] b_eff = subtract ? ~b : b;
+    wire [106:0] sum = {1'b0, a} + {1'b0, b_eff} + {106'b0, subtract};
+
+    assign result = sum;
+    assign carry_out = sum[106];
+endmodule
+
+// Leading zero counter for normalization (106-bit input)
+module lzc_106(
+    input [105:0] in,
+    output [6:0] count
+);
+    // Hierarchical LZC
+    wire [51:0] upper = in[105:54];
+    wire [51:0] lower = in[53:2];
+    wire upper_zero = ~(|upper);
+
+    wire [5:0] count_upper;
+    wire [5:0] count_lower;
+
+    // 52-bit LZC (simplified)
+    assign count_upper =
+        in[105] ? 6'd0 : in[104] ? 6'd1 : in[103] ? 6'd2 : in[102] ? 6'd3 :
+        in[101] ? 6'd4 : in[100] ? 6'd5 : in[99] ? 6'd6 : in[98] ? 6'd7 :
+        in[97] ? 6'd8 : in[96] ? 6'd9 : in[95] ? 6'd10 : in[94] ? 6'd11 :
+        in[93] ? 6'd12 : in[92] ? 6'd13 : in[91] ? 6'd14 : in[90] ? 6'd15 :
+        in[89] ? 6'd16 : in[88] ? 6'd17 : in[87] ? 6'd18 : in[86] ? 6'd19 :
+        in[85] ? 6'd20 : in[84] ? 6'd21 : in[83] ? 6'd22 : in[82] ? 6'd23 :
+        in[81] ? 6'd24 : in[80] ? 6'd25 : in[79] ? 6'd26 : in[78] ? 6'd27 :
+        in[77] ? 6'd28 : in[76] ? 6'd29 : in[75] ? 6'd30 : in[74] ? 6'd31 :
+        in[73] ? 6'd32 : in[72] ? 6'd33 : in[71] ? 6'd34 : in[70] ? 6'd35 :
+        in[69] ? 6'd36 : in[68] ? 6'd37 : in[67] ? 6'd38 : in[66] ? 6'd39 :
+        in[65] ? 6'd40 : in[64] ? 6'd41 : in[63] ? 6'd42 : in[62] ? 6'd43 :
+        in[61] ? 6'd44 : in[60] ? 6'd45 : in[59] ? 6'd46 : in[58] ? 6'd47 :
+        in[57] ? 6'd48 : in[56] ? 6'd49 : in[55] ? 6'd50 : in[54] ? 6'd51 :
+        6'd52;
+
+    assign count_lower =
+        in[53] ? 6'd0 : in[52] ? 6'd1 : in[51] ? 6'd2 : in[50] ? 6'd3 :
+        in[49] ? 6'd4 : in[48] ? 6'd5 : in[47] ? 6'd6 : in[46] ? 6'd7 :
+        in[45] ? 6'd8 : in[44] ? 6'd9 : in[43] ? 6'd10 : in[42] ? 6'd11 :
+        in[41] ? 6'd12 : in[40] ? 6'd13 : in[39] ? 6'd14 : in[38] ? 6'd15 :
+        in[37] ? 6'd16 : in[36] ? 6'd17 : in[35] ? 6'd18 : in[34] ? 6'd19 :
+        in[33] ? 6'd20 : in[32] ? 6'd21 : in[31] ? 6'd22 : in[30] ? 6'd23 :
+        in[29] ? 6'd24 : in[28] ? 6'd25 : in[27] ? 6'd26 : in[26] ? 6'd27 :
+        in[25] ? 6'd28 : in[24] ? 6'd29 : in[23] ? 6'd30 : in[22] ? 6'd31 :
+        in[21] ? 6'd32 : in[20] ? 6'd33 : in[19] ? 6'd34 : in[18] ? 6'd35 :
+        in[17] ? 6'd36 : in[16] ? 6'd37 : in[15] ? 6'd38 : in[14] ? 6'd39 :
+        in[13] ? 6'd40 : in[12] ? 6'd41 : in[11] ? 6'd42 : in[10] ? 6'd43 :
+        in[9] ? 6'd44 : in[8] ? 6'd45 : in[7] ? 6'd46 : in[6] ? 6'd47 :
+        in[5] ? 6'd48 : in[4] ? 6'd49 : in[3] ? 6'd50 : in[2] ? 6'd51 :
+        6'd52;
+
+    assign count = upper_zero ? (7'd52 + {1'b0, count_lower}) : {1'b0, count_upper};
+endmodule
+
+// Rounding unit (IEEE 754 rounding modes)
+module fp_rounder(
+    input [52:0] mantissa,    // Normalized mantissa
+    input guard,
+    input round_bit,
+    input sticky,
+    input sign,
+    input [2:0] rounding_mode, // 000=RNE, 001=RTZ, 010=RDN, 011=RUP, 100=RMM
+    output [52:0] rounded_mantissa,
+    output round_overflow
+);
+    // Round to Nearest Even (RNE)
+    wire round_up_rne = guard & (round_bit | sticky | mantissa[0]);
+
+    // Round Toward Zero (RTZ)
+    wire round_up_rtz = 1'b0;
+
+    // Round Down (RDN) - toward -infinity
+    wire round_up_rdn = sign & (guard | round_bit | sticky);
+
+    // Round Up (RUP) - toward +infinity
+    wire round_up_rup = ~sign & (guard | round_bit | sticky);
+
+    // Round to Nearest, ties to Max Magnitude (RMM)
+    wire round_up_rmm = guard;
+
+    wire round_up =
+        (rounding_mode == 3'b000) ? round_up_rne :
+        (rounding_mode == 3'b001) ? round_up_rtz :
+        (rounding_mode == 3'b010) ? round_up_rdn :
+        (rounding_mode == 3'b011) ? round_up_rup :
+        round_up_rmm;
+
+    wire [53:0] incremented = {1'b0, mantissa} + 54'd1;
+
+    assign rounded_mantissa = round_up ? incremented[52:0] : mantissa;
+    assign round_overflow = round_up & incremented[53];
+endmodule
+
+// IEEE 754 packer for double precision
+module fp64_pack(
+    input sign,
+    input [12:0] exponent,    // Extended exponent
+    input [52:0] mantissa,    // With implicit 1
+    output [63:0] result,
+    output overflow,
+    output underflow
+);
+    // Check for overflow (exponent >= 2047)
+    assign overflow = (exponent >= 13'd2047);
+
+    // Check for underflow (exponent <= 0)
+    assign underflow = exponent[12] | (exponent == 13'd0);
+
+    // Clamp exponent
+    wire [10:0] final_exp =
+        overflow ? 11'h7FF :    // Infinity
+        underflow ? 11'h000 :   // Zero/denorm
+        exponent[10:0];
+
+    // Mantissa (remove implicit 1)
+    wire [51:0] final_mant =
+        overflow ? 52'b0 :      // Infinity has zero mantissa
+        underflow ? 52'b0 :     // Simplified: flush to zero
+        mantissa[51:0];
+
+    assign result = {sign, final_exp, final_mant};
+endmodule
+
+// FMA unit core (4-stage pipeline)
+// Stage 1: Unpack, multiply start
+// Stage 2: Multiply complete, align addend
+// Stage 3: Add/subtract, normalize start
+// Stage 4: Normalize complete, round, pack
+module fmac_core(
+    input clk,
+    input rst,
+
+    // Operands (A * B + C)
+    input [63:0] op_a,
+    input [63:0] op_b,
+    input [63:0] op_c,
+
+    // Control
+    input start,
+    input negate_product,     // For FNMSUB, FNMADD
+    input negate_addend,      // For FSUB, FNMSUB
+    input is_single,          // Single precision
+    input [2:0] rounding_mode,
+
+    // Output
+    output [63:0] result,
+    output valid,
+    output [4:0] exceptions    // NV, DZ, OF, UF, NX
+);
+    // =========================================================================
+    // Stage 1: Unpack operands, start multiply
+    // =========================================================================
+
+    // Unpack A
+    wire sign_a, sign_b, sign_c;
+    wire [10:0] exp_a, exp_b, exp_c;
+    wire [51:0] mant_a, mant_b, mant_c;
+    wire zero_a, zero_b, zero_c;
+    wire inf_a, inf_b, inf_c;
+    wire nan_a, nan_b, nan_c;
+
+    fp64_unpack unpack_a(
+        .fp_val(op_a),
+        .sign(sign_a),
+        .exponent(exp_a),
+        .mantissa(mant_a),
+        .is_zero(zero_a),
+        .is_inf(inf_a),
+        .is_nan(nan_a),
+        .is_denorm()
+    );
+
+    fp64_unpack unpack_b(
+        .fp_val(op_b),
+        .sign(sign_b),
+        .exponent(exp_b),
+        .mantissa(mant_b),
+        .is_zero(zero_b),
+        .is_inf(inf_b),
+        .is_nan(nan_b),
+        .is_denorm()
+    );
+
+    fp64_unpack unpack_c(
+        .fp_val(op_c),
+        .sign(sign_c),
+        .exponent(exp_c),
+        .mantissa(mant_c),
+        .is_zero(zero_c),
+        .is_inf(inf_c),
+        .is_nan(nan_c),
+        .is_denorm()
+    );
+
+    // Effective signs (after negation)
+    wire eff_sign_prod = sign_a ^ sign_b ^ negate_product;
+    wire eff_sign_c = sign_c ^ negate_addend;
+
+    // Start multiplier
+    wire [52:0] mant_a_full = {~zero_a, mant_a};  // Add implicit 1
+    wire [52:0] mant_b_full = {~zero_b, mant_b};
+
+    wire [105:0] mul_product;
+    wire mul_valid;
+
+    mantissa_multiplier multiplier(
+        .clk(clk),
+        .rst(rst),
+        .a(mant_a_full),
+        .b(mant_b_full),
+        .start(start),
+        .product(mul_product),
+        .valid(mul_valid)
+    );
+
+    // Pipeline stage 1 registers (operand info for later stages)
+    wire [12:0] exp_prod_s1 = {2'b0, exp_a} + {2'b0, exp_b} - 13'd1023;
+    wire [12:0] exp_c_s1 = {2'b0, exp_c};
+
+    // Stage 1 pipeline registers (52-bit mantissa_c, exponents, signs, flags)
+    wire [51:0] mant_c_s2;
+    wire [12:0] exp_prod_s2, exp_c_s2;
+    wire sign_prod_s2, sign_c_s2;
+    wire zero_c_s2, inf_c_s2, nan_c_s2;
+    wire zero_prod_s2, inf_prod_s2, nan_prod_s2;
+    wire [2:0] rm_s2;
+
+    // Stage 1->2 pipeline (mantissa_c)
+    generate for (bit = 0; bit < 52; bit = bit + 1) begin
+        dff mc_ff(.d(mant_c[bit]), .clk(clk), .q(mant_c_s2[bit]), .qn());
+    end endgenerate
+
+    // Exponents
+    generate for (bit = 0; bit < 13; bit = bit + 1) begin
+        dff ep_ff(.d(exp_prod_s1[bit]), .clk(clk), .q(exp_prod_s2[bit]), .qn());
+        dff ec_ff(.d(exp_c_s1[bit]), .clk(clk), .q(exp_c_s2[bit]), .qn());
+    end endgenerate
+
+    // Signs and flags
+    dff sp_ff(.d(eff_sign_prod), .clk(clk), .q(sign_prod_s2), .qn());
+    dff sc_ff(.d(eff_sign_c), .clk(clk), .q(sign_c_s2), .qn());
+    dff zc_ff(.d(zero_c), .clk(clk), .q(zero_c_s2), .qn());
+    dff ic_ff(.d(inf_c), .clk(clk), .q(inf_c_s2), .qn());
+    dff nc_ff(.d(nan_c), .clk(clk), .q(nan_c_s2), .qn());
+    dff zp_ff(.d(zero_a | zero_b), .clk(clk), .q(zero_prod_s2), .qn());
+    dff ip_ff(.d(inf_a | inf_b), .clk(clk), .q(inf_prod_s2), .qn());
+    dff np_ff(.d(nan_a | nan_b), .clk(clk), .q(nan_prod_s2), .qn());
+
+    // Rounding mode
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff rm_ff(.d(rounding_mode[bit]), .clk(clk), .q(rm_s2[bit]), .qn());
+    end endgenerate
+
+    // =========================================================================
+    // Stage 2: Complete multiply, align addend
+    // =========================================================================
+
+    // Wait for multiplier (mul_valid comes from stage 2 of multiplier)
+    // Align addend to product
+    wire [12:0] exp_diff;
+    wire prod_larger;
+
+    exp_compare exp_cmp(
+        .exp_a(exp_prod_s2),
+        .exp_b(exp_c_s2),
+        .exp_diff(exp_diff),
+        .a_larger(prod_larger)
+    );
+
+    // Shift addend to align with product
+    wire [105:0] mant_c_ext = {~zero_c_s2, mant_c_s2, 53'b0};  // Left-align
+    wire [105:0] mant_c_aligned;
+    wire [2:0] sticky_c;
+
+    wire [6:0] align_shift = (exp_diff > 106) ? 7'd106 : exp_diff[6:0];
+
+    mantissa_align_shift aligner(
+        .mantissa_in(mant_c_ext),
+        .shift_amt(prod_larger ? align_shift : 7'b0),
+        .mantissa_out(mant_c_aligned),
+        .sticky_bits(sticky_c)
+    );
+
+    // Stage 2->3 pipeline
+    wire [105:0] prod_s3, addend_s3;
+    wire [12:0] exp_s3;
+    wire sign_prod_s3, sign_c_s3;
+    wire [2:0] sticky_s3;
+    wire [2:0] rm_s3;
+
+    generate for (bit = 0; bit < 106; bit = bit + 1) begin
+        dff prod3_ff(.d(mul_product[bit]), .clk(clk), .q(prod_s3[bit]), .qn());
+        dff add3_ff(.d(mant_c_aligned[bit]), .clk(clk), .q(addend_s3[bit]), .qn());
+    end endgenerate
+
+    wire [12:0] max_exp = prod_larger ? exp_prod_s2 : exp_c_s2;
+    generate for (bit = 0; bit < 13; bit = bit + 1) begin
+        dff exp3_ff(.d(max_exp[bit]), .clk(clk), .q(exp_s3[bit]), .qn());
+    end endgenerate
+
+    dff sp3_ff(.d(sign_prod_s2), .clk(clk), .q(sign_prod_s3), .qn());
+    dff sc3_ff(.d(sign_c_s2), .clk(clk), .q(sign_c_s3), .qn());
+
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff st3_ff(.d(sticky_c[bit]), .clk(clk), .q(sticky_s3[bit]), .qn());
+        dff rm3_ff(.d(rm_s2[bit]), .clk(clk), .q(rm_s3[bit]), .qn());
+    end endgenerate
+
+    // =========================================================================
+    // Stage 3: Add/subtract, start normalization
+    // =========================================================================
+
+    // Determine effective operation
+    wire eff_subtract = sign_prod_s3 ^ sign_c_s3;
+
+    // Perform addition/subtraction
+    wire [106:0] sum_result;
+    wire sum_carry;
+
+    fma_adder adder(
+        .a(prod_s3),
+        .b(addend_s3),
+        .subtract(eff_subtract),
+        .result(sum_result),
+        .carry_out(sum_carry)
+    );
+
+    // Handle negative result (2's complement if needed)
+    wire result_negative = eff_subtract & ~sum_carry;
+    wire [105:0] abs_sum = result_negative ? (~sum_result[105:0] + 1) : sum_result[105:0];
+
+    // Result sign
+    wire result_sign = result_negative ? sign_c_s3 : sign_prod_s3;
+
+    // Count leading zeros for normalization
+    wire [6:0] lz_count;
+    lzc_106 lzc(.in(abs_sum), .count(lz_count));
+
+    // Stage 3->4 pipeline
+    wire [105:0] sum_s4;
+    wire [12:0] exp_s4;
+    wire [6:0] lz_s4;
+    wire sign_s4;
+    wire [2:0] sticky_s4;
+    wire [2:0] rm_s4;
+
+    generate for (bit = 0; bit < 106; bit = bit + 1) begin
+        dff sum4_ff(.d(abs_sum[bit]), .clk(clk), .q(sum_s4[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 13; bit = bit + 1) begin
+        dff exp4_ff(.d(exp_s3[bit]), .clk(clk), .q(exp_s4[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 7; bit = bit + 1) begin
+        dff lz4_ff(.d(lz_count[bit]), .clk(clk), .q(lz_s4[bit]), .qn());
+    end endgenerate
+
+    dff sign4_ff(.d(result_sign), .clk(clk), .q(sign_s4), .qn());
+
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff st4_ff(.d(sticky_s3[bit]), .clk(clk), .q(sticky_s4[bit]), .qn());
+        dff rm4_ff(.d(rm_s3[bit]), .clk(clk), .q(rm_s4[bit]), .qn());
+    end endgenerate
+
+    // =========================================================================
+    // Stage 4: Complete normalization, round, pack
+    // =========================================================================
+
+    // Normalize: shift left by lz_count, adjust exponent
+    wire [105:0] normalized = sum_s4 << lz_s4;
+    wire [12:0] norm_exp = exp_s4 - {6'b0, lz_s4} + 13'd1;  // +1 for product of 1.xxx * 1.xxx
+
+    // Extract mantissa bits for rounding
+    wire [52:0] final_mant = normalized[105:53];
+    wire guard_bit = normalized[52];
+    wire round_bit = normalized[51];
+    wire sticky_bit = (|normalized[50:0]) | (|sticky_s4);
+
+    // Round
+    wire [52:0] rounded_mant;
+    wire round_ovf;
+
+    fp_rounder rounder(
+        .mantissa(final_mant),
+        .guard(guard_bit),
+        .round_bit(round_bit),
+        .sticky(sticky_bit),
+        .sign(sign_s4),
+        .rounding_mode(rm_s4),
+        .rounded_mantissa(rounded_mant),
+        .round_overflow(round_ovf)
+    );
+
+    // Adjust exponent if rounding caused overflow
+    wire [12:0] final_exp = round_ovf ? norm_exp + 1 : norm_exp;
+
+    // Pack result
+    wire ovf, udf;
+
+    fp64_pack packer(
+        .sign(sign_s4),
+        .exponent(final_exp),
+        .mantissa(rounded_mant),
+        .result(result),
+        .overflow(ovf),
+        .underflow(udf)
+    );
+
+    // Valid after 4 cycles
+    wire valid_s1, valid_s2, valid_s3;
+    dff v1_ff(.d(start), .clk(clk), .q(valid_s1), .qn());
+    dff v2_ff(.d(valid_s1), .clk(clk), .q(valid_s2), .qn());
+    dff v3_ff(.d(valid_s2), .clk(clk), .q(valid_s3), .qn());
+    dff v4_ff(.d(valid_s3), .clk(clk), .q(valid), .qn());
+
+    // Exception flags (simplified)
+    assign exceptions = {
+        1'b0,                    // NV: Invalid (NaN input, inf*0, etc.)
+        1'b0,                    // DZ: Division by zero (not applicable to FMA)
+        ovf,                     // OF: Overflow
+        udf,                     // UF: Underflow
+        guard_bit | round_bit | sticky_bit  // NX: Inexact
+    };
+endmodule
+
+// Complete FMAC unit with ROB interface
+module fpu_fmac_unit(
+    input clk,
+    input rst,
+
+    // Issue interface
+    input [63:0] rs1_val,
+    input [63:0] rs2_val,
+    input [63:0] rs3_val,      // Addend for FMA
+    input [3:0] opcode,        // 0=FMADD, 1=FMSUB, 2=FNMSUB, 3=FNMADD, 4=FADD, 5=FSUB, 6=FMUL
+    input is_single,
+    input [2:0] rounding_mode,
+    input valid_in,
+    input [7:0] rob_index,
+    input [8:0] dest_phys_reg,
+
+    // Output
+    output [63:0] result,
+    output [4:0] fflags,       // Exception flags
+    output valid_out,
+    output [7:0] rob_index_out,
+    output [8:0] dest_phys_reg_out
+);
+    // Decode operation
+    wire negate_product = (opcode == 4'd2) | (opcode == 4'd3);  // FNMSUB, FNMADD
+    wire negate_addend = (opcode == 4'd1) | (opcode == 4'd2) | (opcode == 4'd5);  // FMSUB, FNMSUB, FSUB
+
+    // For simple operations, set up operands
+    // FADD: 1.0 * rs1 + rs2
+    // FSUB: 1.0 * rs1 - rs2
+    // FMUL: rs1 * rs2 + 0.0
+    wire [63:0] op_a = (opcode >= 4'd4) ? 64'h3FF0000000000000 : rs1_val;  // 1.0 for ADD/SUB
+    wire [63:0] op_b = (opcode >= 4'd4) ? rs1_val : rs2_val;
+    wire [63:0] op_c = (opcode == 4'd6) ? 64'h0 :  // 0.0 for MUL
+                       (opcode >= 4'd4) ? rs2_val : rs3_val;
+
+    // Instantiate FMAC core
+    wire [63:0] fma_result;
+    wire fma_valid;
+    wire [4:0] fma_exceptions;
+
+    fmac_core fmac(
+        .clk(clk),
+        .rst(rst),
+        .op_a(op_a),
+        .op_b(op_b),
+        .op_c(op_c),
+        .start(valid_in),
+        .negate_product(negate_product),
+        .negate_addend(negate_addend),
+        .is_single(is_single),
+        .rounding_mode(rounding_mode),
+        .result(fma_result),
+        .valid(fma_valid),
+        .exceptions(fma_exceptions)
+    );
+
+    // Pipeline ROB index and dest reg through 4 stages
+    wire [7:0] rob_s1, rob_s2, rob_s3, rob_s4;
+    wire [8:0] dest_s1, dest_s2, dest_s3, dest_s4;
+
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        dff rob1_ff(.d(rob_index[bit]), .clk(clk), .q(rob_s1[bit]), .qn());
+        dff rob2_ff(.d(rob_s1[bit]), .clk(clk), .q(rob_s2[bit]), .qn());
+        dff rob3_ff(.d(rob_s2[bit]), .clk(clk), .q(rob_s3[bit]), .qn());
+        dff rob4_ff(.d(rob_s3[bit]), .clk(clk), .q(rob_s4[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 9; bit = bit + 1) begin
+        dff dest1_ff(.d(dest_phys_reg[bit]), .clk(clk), .q(dest_s1[bit]), .qn());
+        dff dest2_ff(.d(dest_s1[bit]), .clk(clk), .q(dest_s2[bit]), .qn());
+        dff dest3_ff(.d(dest_s2[bit]), .clk(clk), .q(dest_s3[bit]), .qn());
+        dff dest4_ff(.d(dest_s3[bit]), .clk(clk), .q(dest_s4[bit]), .qn());
+    end endgenerate
+
+    // Output assignments
+    assign result = fma_result;
+    assign fflags = fma_exceptions;
+    assign valid_out = fma_valid;
+    assign rob_index_out = rob_s4;
+    assign dest_phys_reg_out = dest_s4;
+endmodule

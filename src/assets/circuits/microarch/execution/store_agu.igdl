@@ -1,0 +1,409 @@
+// ABOUTME: Store Address Generation Unit per spec Section 4.4.
+// ABOUTME: Computes effective addresses for store operations, 1 cycle latency, ~12K gates.
+
+// Store data alignment (shifts data to correct byte lanes)
+module store_data_align(
+    input [63:0] data,
+    input [2:0] addr_low,       // Lower 3 bits of address
+    input [2:0] size,           // 000=byte, 001=half, 010=word, 011=double
+    output [63:0] aligned_data,
+    output [7:0] byte_enable    // Which bytes are valid
+);
+    // Byte enables based on size and address
+    wire [7:0] be_byte = 8'b00000001 << addr_low;
+    wire [7:0] be_half = 8'b00000011 << {addr_low[2:1], 1'b0};
+    wire [7:0] be_word = 8'b00001111 << {addr_low[2], 2'b0};
+    wire [7:0] be_double = 8'b11111111;
+
+    assign byte_enable =
+        (size == 3'b000) ? be_byte :
+        (size == 3'b001) ? be_half :
+        (size == 3'b010) ? be_word :
+        be_double;
+
+    // Shift data to correct byte lanes
+    wire [5:0] shift_amount = {addr_low, 3'b000};  // addr_low * 8
+
+    // For byte store: shift data[7:0] to correct lane
+    // For half store: shift data[15:0] to correct lane
+    // etc.
+    assign aligned_data = data << shift_amount;
+endmodule
+
+// Store address comparator for load queue checks
+module load_check_cam(
+    input [63:0] store_addr,
+    input [2:0] store_size,
+    input valid,
+
+    // Load queue addresses (simplified - 8 most recent loads)
+    input [63:0] lq_addr_0,
+    input [63:0] lq_addr_1,
+    input [63:0] lq_addr_2,
+    input [63:0] lq_addr_3,
+    input [63:0] lq_addr_4,
+    input [63:0] lq_addr_5,
+    input [63:0] lq_addr_6,
+    input [63:0] lq_addr_7,
+    input [7:0] lq_valid,
+    input [7:0] lq_executed,    // Has the load already executed?
+
+    output [7:0] addr_match,    // Which loads have address conflict
+    output violation_detected  // Memory ordering violation
+);
+    // Check for address overlap with each load queue entry
+    // A violation occurs if store address matches an already-executed load
+    assign addr_match[0] = lq_valid[0] & (store_addr[63:3] == lq_addr_0[63:3]);
+    assign addr_match[1] = lq_valid[1] & (store_addr[63:3] == lq_addr_1[63:3]);
+    assign addr_match[2] = lq_valid[2] & (store_addr[63:3] == lq_addr_2[63:3]);
+    assign addr_match[3] = lq_valid[3] & (store_addr[63:3] == lq_addr_3[63:3]);
+    assign addr_match[4] = lq_valid[4] & (store_addr[63:3] == lq_addr_4[63:3]);
+    assign addr_match[5] = lq_valid[5] & (store_addr[63:3] == lq_addr_5[63:3]);
+    assign addr_match[6] = lq_valid[6] & (store_addr[63:3] == lq_addr_6[63:3]);
+    assign addr_match[7] = lq_valid[7] & (store_addr[63:3] == lq_addr_7[63:3]);
+
+    // Violation if matching load has already executed speculatively
+    wire [7:0] violations = addr_match & lq_executed;
+    assign violation_detected = valid & (|violations);
+endmodule
+
+// Store AGU core
+module store_agu(
+    input clk,
+    input rst,
+
+    // Operands from register file
+    input [63:0] base_addr,
+    input [63:0] offset,        // Sign-extended immediate
+    input [63:0] store_data,    // Data to store
+
+    // Control
+    input [2:0] mem_size,       // Store size (byte/half/word/double)
+    input valid_in,
+
+    // Output to memory system
+    output [63:0] effective_addr,
+    output [63:0] vpn,
+    output [11:0] page_offset,
+    output [63:0] aligned_data,
+    output [7:0] byte_enable,
+    output aligned,
+    output valid_out,
+    output [2:0] size_out
+);
+    // Compute effective address
+    wire [63:0] addr;
+    wire [63:0] sum;
+    wire [63:0] carry;
+
+    // Address adder (64-bit)
+    assign sum[0] = base_addr[0] ^ offset[0];
+    assign carry[0] = base_addr[0] & offset[0];
+
+    generate for (bit = 1; bit < 64; bit = bit + 1) begin
+        assign sum[bit] = base_addr[bit] ^ offset[bit] ^ carry[bit-1];
+        assign carry[bit] = (base_addr[bit] & offset[bit]) |
+                           (base_addr[bit] & carry[bit-1]) |
+                           (offset[bit] & carry[bit-1]);
+    end endgenerate
+
+    assign addr = sum;
+
+    // Check alignment
+    wire byte_access = (mem_size == 3'b000);
+    wire half_access = (mem_size == 3'b001);
+    wire word_access = (mem_size == 3'b010);
+    wire double_access = (mem_size == 3'b011);
+
+    wire half_aligned = ~addr[0];
+    wire word_aligned = ~(|addr[1:0]);
+    wire double_aligned = ~(|addr[2:0]);
+
+    wire addr_aligned = byte_access ? 1'b1 :
+                       half_access ? half_aligned :
+                       word_access ? word_aligned :
+                       double_access ? double_aligned :
+                       1'b1;
+
+    // Align store data
+    wire [63:0] data_aligned;
+    wire [7:0] be;
+
+    store_data_align data_align(
+        .data(store_data),
+        .addr_low(addr[2:0]),
+        .size(mem_size),
+        .aligned_data(data_aligned),
+        .byte_enable(be)
+    );
+
+    // TLB request
+    assign vpn = {12'b0, addr[63:12]};
+    assign page_offset = addr[11:0];
+
+    // Output assignments
+    assign effective_addr = addr;
+    assign aligned_data = data_aligned;
+    assign byte_enable = be;
+    assign aligned = addr_aligned;
+    assign valid_out = valid_in;
+    assign size_out = mem_size;
+endmodule
+
+// Complete Store AGU with ROB interface
+module store_agu_unit(
+    input clk,
+    input rst,
+
+    // Issue interface
+    input [63:0] rs1_val,       // Base address
+    input [63:0] rs2_val,       // Store data
+    input [63:0] imm_val,       // Offset (sign-extended)
+    input [2:0] mem_size,
+    input valid_in,
+    input [7:0] rob_index,
+    input [5:0] sq_index,       // Store queue entry
+
+    // Load queue interface for violation check
+    input [63:0] lq_addr_0,
+    input [63:0] lq_addr_1,
+    input [63:0] lq_addr_2,
+    input [63:0] lq_addr_3,
+    input [63:0] lq_addr_4,
+    input [63:0] lq_addr_5,
+    input [63:0] lq_addr_6,
+    input [63:0] lq_addr_7,
+    input [7:0] lq_valid,
+    input [7:0] lq_executed,
+
+    // Output to store queue
+    output [63:0] effective_addr,
+    output [63:0] vpn,
+    output [11:0] page_offset,
+    output [63:0] aligned_data,
+    output [7:0] byte_enable,
+    output aligned,
+    output valid_out,
+    output [2:0] size_out,
+    output [7:0] rob_index_out,
+    output [5:0] sq_index_out,
+
+    // Memory ordering violation
+    output [7:0] lq_violation_mask,
+    output violation_detected
+);
+    // AGU core
+    wire [63:0] addr;
+    wire [63:0] tlb_vpn;
+    wire [11:0] tlb_page_offset;
+    wire [63:0] data_aligned;
+    wire [7:0] be;
+    wire addr_aligned;
+    wire agu_valid;
+    wire [2:0] agu_size;
+
+    store_agu agu(
+        .clk(clk),
+        .rst(rst),
+        .base_addr(rs1_val),
+        .offset(imm_val),
+        .store_data(rs2_val),
+        .mem_size(mem_size),
+        .valid_in(valid_in),
+        .effective_addr(addr),
+        .vpn(tlb_vpn),
+        .page_offset(tlb_page_offset),
+        .aligned_data(data_aligned),
+        .byte_enable(be),
+        .aligned(addr_aligned),
+        .valid_out(agu_valid),
+        .size_out(agu_size)
+    );
+
+    // Load queue conflict check
+    wire [7:0] conflict_mask;
+    wire violation;
+
+    load_check_cam lq_check(
+        .store_addr(addr),
+        .store_size(mem_size),
+        .valid(valid_in),
+        .lq_addr_0(lq_addr_0),
+        .lq_addr_1(lq_addr_1),
+        .lq_addr_2(lq_addr_2),
+        .lq_addr_3(lq_addr_3),
+        .lq_addr_4(lq_addr_4),
+        .lq_addr_5(lq_addr_5),
+        .lq_addr_6(lq_addr_6),
+        .lq_addr_7(lq_addr_7),
+        .lq_valid(lq_valid),
+        .lq_executed(lq_executed),
+        .addr_match(conflict_mask),
+        .violation_detected(violation)
+    );
+
+    // Output assignments
+    assign effective_addr = addr;
+    assign vpn = tlb_vpn;
+    assign page_offset = tlb_page_offset;
+    assign aligned_data = data_aligned;
+    assign byte_enable = be;
+    assign aligned = addr_aligned;
+    assign valid_out = agu_valid;
+    assign size_out = agu_size;
+    assign rob_index_out = rob_index;
+    assign sq_index_out = sq_index;
+    assign lq_violation_mask = conflict_mask;
+    assign violation_detected = violation;
+endmodule
+
+// Store buffer entry for committed stores
+module store_buffer_entry(
+    input clk,
+    input rst,
+
+    // Entry state
+    output valid,
+    output [63:0] addr,
+    output [63:0] data,
+    output [7:0] byte_en,
+    output [2:0] size,
+
+    // Write interface
+    input write_en,
+    input [63:0] write_addr,
+    input [63:0] write_data,
+    input [7:0] write_byte_en,
+    input [2:0] write_size,
+
+    // Clear (when written to cache)
+    input clear
+);
+    // Valid bit
+    wire valid_bit;
+    wire next_valid = clear ? 1'b0 : (write_en ? 1'b1 : valid_bit);
+    dff valid_ff(.d(next_valid), .clk(clk), .q(valid_bit), .qn());
+    assign valid = valid_bit;
+
+    // Address (64 bits)
+    wire [63:0] stored_addr;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d_in = write_en ? write_addr[bit] : stored_addr[bit];
+        dff addr_ff(.d(d_in), .clk(clk), .q(stored_addr[bit]), .qn());
+    end endgenerate
+    assign addr = stored_addr;
+
+    // Data (64 bits)
+    wire [63:0] stored_data;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d_in = write_en ? write_data[bit] : stored_data[bit];
+        dff data_ff(.d(d_in), .clk(clk), .q(stored_data[bit]), .qn());
+    end endgenerate
+    assign data = stored_data;
+
+    // Byte enable (8 bits)
+    wire [7:0] stored_be;
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        wire d_in = write_en ? write_byte_en[bit] : stored_be[bit];
+        dff be_ff(.d(d_in), .clk(clk), .q(stored_be[bit]), .qn());
+    end endgenerate
+    assign byte_en = stored_be;
+
+    // Size (3 bits)
+    wire [2:0] stored_size;
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        wire d_in = write_en ? write_size[bit] : stored_size[bit];
+        dff size_ff(.d(d_in), .clk(clk), .q(stored_size[bit]), .qn());
+    end endgenerate
+    assign size = stored_size;
+endmodule
+
+// Store buffer (8 entries for coalescing committed stores)
+module store_buffer(
+    input clk,
+    input rst,
+
+    // Write from commit (store committed)
+    input commit_en,
+    input [63:0] commit_addr,
+    input [63:0] commit_data,
+    input [7:0] commit_byte_en,
+    input [2:0] commit_size,
+
+    // Drain to cache
+    input drain_en,
+    output drain_valid,
+    output [63:0] drain_addr,
+    output [63:0] drain_data,
+    output [7:0] drain_byte_en,
+    output [2:0] drain_size,
+
+    // Status
+    output full,
+    output empty,
+    output [3:0] count
+);
+    // 8-entry circular buffer
+    wire [7:0] entry_valid;
+    wire [63:0] entry_addr[7:0];
+    wire [63:0] entry_data[7:0];
+    wire [7:0] entry_be[7:0];
+    wire [2:0] entry_size[7:0];
+
+    // Head and tail pointers (3 bits each)
+    wire [2:0] head, tail;
+    wire [2:0] next_head, next_tail;
+
+    // Head advances on drain
+    assign next_head = drain_en & drain_valid ? head + 1 : head;
+
+    // Tail advances on commit
+    assign next_tail = commit_en & ~full ? tail + 1 : tail;
+
+    // Head register
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff head_ff(.d(next_head[bit]), .clk(clk), .q(head[bit]), .qn());
+    end endgenerate
+
+    // Tail register
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff tail_ff(.d(next_tail[bit]), .clk(clk), .q(tail[bit]), .qn());
+    end endgenerate
+
+    // Entry instantiation
+    generate for (i = 0; i < 8; i = i + 1) begin
+        wire write_this = commit_en & ~full & (tail == i);
+        wire clear_this = drain_en & drain_valid & (head == i);
+
+        store_buffer_entry entry(
+            .clk(clk),
+            .rst(rst),
+            .valid(entry_valid[i]),
+            .addr(entry_addr[i]),
+            .data(entry_data[i]),
+            .byte_en(entry_be[i]),
+            .size(entry_size[i]),
+            .write_en(write_this),
+            .write_addr(commit_addr),
+            .write_data(commit_data),
+            .write_byte_en(commit_byte_en),
+            .write_size(commit_size),
+            .clear(clear_this)
+        );
+    end endgenerate
+
+    // Drain output (from head)
+    assign drain_valid = entry_valid[head];
+    assign drain_addr = entry_addr[head];
+    assign drain_data = entry_data[head];
+    assign drain_byte_en = entry_be[head];
+    assign drain_size = entry_size[head];
+
+    // Status
+    assign empty = (head == tail) & ~entry_valid[head];
+    assign full = (head == tail) & entry_valid[head];
+
+    // Count entries
+    wire [3:0] raw_count = {1'b0, tail} - {1'b0, head};
+    assign count = (tail >= head) ? raw_count : (8 - raw_count);
+endmodule

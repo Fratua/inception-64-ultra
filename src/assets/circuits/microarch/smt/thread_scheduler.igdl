@@ -1,0 +1,604 @@
+// ABOUTME: Thread scheduler for 2-way SMT per spec Section 4.2.2.
+// ABOUTME: ICOUNT policy prioritizes thread with fewer in-flight instructions. ~15K gates.
+
+// Scheduling policy encoding
+`define POLICY_ICOUNT       3'b000  // Prioritize fewer in-flight instructions
+`define POLICY_STALL_BASED  3'b001  // Deprioritize stalled threads
+`define POLICY_FLUSH_RECOV  3'b010  // Priority to recovering thread
+`define POLICY_FAIR_SHARE   3'b011  // Long-term balance
+`define POLICY_ROUND_ROBIN  3'b100  // Alternate each cycle
+
+// Thread state encoding (from thread_state.igdl)
+`define THREAD_RUNNING    3'b000
+`define THREAD_STALLED    3'b001
+`define THREAD_RECOVERING 3'b010
+`define THREAD_EXCEPTION  3'b011
+`define THREAD_HALTED     3'b100
+`define THREAD_DISABLED   3'b101
+
+// ICOUNT priority calculator
+// Thread with fewer in-flight instructions gets higher priority
+module icount_priority(
+    input [7:0] t0_inflight,     // Thread 0 in-flight instruction count
+    input [7:0] t1_inflight,     // Thread 1 in-flight instruction count
+    input [2:0] t0_state,        // Thread 0 state
+    input [2:0] t1_state,        // Thread 1 state
+
+    output t0_higher_priority,   // Thread 0 has higher priority
+    output t1_higher_priority,   // Thread 1 has higher priority
+    output tie                   // Equal priority
+);
+    // Check if threads are eligible (running or recovering)
+    wire t0_eligible = (t0_state == `THREAD_RUNNING) | (t0_state == `THREAD_RECOVERING);
+    wire t1_eligible = (t1_state == `THREAD_RUNNING) | (t1_state == `THREAD_RECOVERING);
+
+    // If only one thread eligible, it wins
+    wire t0_only = t0_eligible & ~t1_eligible;
+    wire t1_only = t1_eligible & ~t0_eligible;
+
+    // If both eligible, compare in-flight counts (fewer = higher priority)
+    wire t0_fewer = (t0_inflight < t1_inflight);
+    wire t1_fewer = (t1_inflight < t0_inflight);
+    wire equal_count = (t0_inflight == t1_inflight);
+
+    // Priority assignment
+    assign t0_higher_priority = t0_only | (t0_eligible & t1_eligible & t0_fewer);
+    assign t1_higher_priority = t1_only | (t0_eligible & t1_eligible & t1_fewer);
+    assign tie = t0_eligible & t1_eligible & equal_count;
+endmodule
+
+// Stall-based priority (deprioritize stalled threads)
+module stall_based_priority(
+    input [2:0] t0_state,
+    input [2:0] t1_state,
+    input [3:0] t0_stall_reason,
+    input [3:0] t1_stall_reason,
+    input [15:0] t0_stall_cycles,   // Cycles in current stall
+    input [15:0] t1_stall_cycles,
+
+    output t0_higher_priority,
+    output t1_higher_priority,
+    output tie
+);
+    // Stalled threads get lower priority
+    wire t0_stalled = (t0_state == `THREAD_STALLED);
+    wire t1_stalled = (t1_state == `THREAD_STALLED);
+
+    // Long stall threshold (reduce priority if stalled > 64 cycles)
+    parameter [15:0] LONG_STALL = 16'd64;
+    wire t0_long_stall = t0_stalled & (t0_stall_cycles > LONG_STALL);
+    wire t1_long_stall = t1_stalled & (t1_stall_cycles > LONG_STALL);
+
+    // Check eligibility
+    wire t0_eligible = (t0_state == `THREAD_RUNNING) | (t0_state == `THREAD_RECOVERING);
+    wire t1_eligible = (t1_state == `THREAD_RUNNING) | (t1_state == `THREAD_RECOVERING);
+
+    // Running thread beats stalled thread
+    // Short-stalled beats long-stalled
+    wire t0_wins = (t0_eligible & ~t1_eligible) |
+                   (t0_eligible & t1_stalled) |
+                   (t0_stalled & t1_long_stall & ~t0_long_stall);
+
+    wire t1_wins = (t1_eligible & ~t0_eligible) |
+                   (t1_eligible & t0_stalled) |
+                   (t1_stalled & t0_long_stall & ~t1_long_stall);
+
+    assign t0_higher_priority = t0_wins;
+    assign t1_higher_priority = t1_wins;
+    assign tie = ~t0_wins & ~t1_wins & (t0_eligible | t0_stalled) & (t1_eligible | t1_stalled);
+endmodule
+
+// Flush recovery priority (give recovering thread priority)
+module flush_recovery_priority(
+    input [2:0] t0_state,
+    input [2:0] t1_state,
+    input [7:0] t0_inflight,
+    input [7:0] t1_inflight,
+
+    output t0_higher_priority,
+    output t1_higher_priority,
+    output tie
+);
+    // Recovering thread gets absolute priority
+    wire t0_recovering = (t0_state == `THREAD_RECOVERING);
+    wire t1_recovering = (t1_state == `THREAD_RECOVERING);
+    wire t0_running = (t0_state == `THREAD_RUNNING);
+    wire t1_running = (t1_state == `THREAD_RUNNING);
+
+    // Recovering > Running
+    wire t0_wins = t0_recovering & ~t1_recovering;
+    wire t1_wins = t1_recovering & ~t0_recovering;
+
+    // If both recovering or both running, fall back to ICOUNT
+    wire both_same = (t0_recovering & t1_recovering) | (t0_running & t1_running);
+    wire t0_icount = (t0_inflight < t1_inflight);
+    wire t1_icount = (t1_inflight < t0_inflight);
+
+    assign t0_higher_priority = t0_wins | (both_same & t0_icount);
+    assign t1_higher_priority = t1_wins | (both_same & t1_icount);
+    assign tie = both_same & (t0_inflight == t1_inflight);
+endmodule
+
+// Fair share tracking (long-term instruction balance)
+module fair_share_tracker(
+    input clk,
+    input rst,
+
+    // Instructions retired per thread
+    input [3:0] t0_retired,
+    input [3:0] t1_retired,
+    input retire_valid,
+
+    // Window for tracking (reset every N cycles)
+    input [15:0] window_size,
+    input window_reset,
+
+    // Fairness outputs
+    output t0_behind,        // T0 has retired fewer instructions
+    output t1_behind,        // T1 has retired fewer instructions
+    output [31:0] t0_total,  // Total instructions retired by T0
+    output [31:0] t1_total,  // Total instructions retired by T1
+    output [7:0] imbalance   // Percentage imbalance (0-100)
+);
+    // Counters for retired instructions
+    wire [31:0] t0_count_reg, t1_count_reg;
+    wire [31:0] t0_count_next, t1_count_next;
+
+    // Accumulate retired instructions
+    assign t0_count_next = window_reset ? 32'd0 :
+                           (retire_valid ? t0_count_reg + {28'b0, t0_retired} : t0_count_reg);
+    assign t1_count_next = window_reset ? 32'd0 :
+                           (retire_valid ? t1_count_reg + {28'b0, t1_retired} : t1_count_reg);
+
+    // T0 counter
+    generate for (bit = 0; bit < 32; bit = bit + 1) begin
+        wire d_in = rst ? 1'b0 : t0_count_next[bit];
+        dff t0_cnt_ff(
+            .d(d_in),
+            .clk(clk),
+            .q(t0_count_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // T1 counter
+    generate for (bit = 0; bit < 32; bit = bit + 1) begin
+        wire d_in = rst ? 1'b0 : t1_count_next[bit];
+        dff t1_cnt_ff(
+            .d(d_in),
+            .clk(clk),
+            .q(t1_count_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // Determine which thread is behind
+    assign t0_behind = (t0_count_reg < t1_count_reg);
+    assign t1_behind = (t1_count_reg < t0_count_reg);
+
+    // Calculate imbalance percentage
+    wire [32:0] total = {1'b0, t0_count_reg} + {1'b0, t1_count_reg};
+    wire [31:0] diff = t0_behind ? (t1_count_reg - t0_count_reg) :
+                                   (t0_count_reg - t1_count_reg);
+
+    // imbalance = (diff / total) * 100
+    // Approximate: (diff * 100) / total
+    // For simplicity, saturate at 100
+    wire [38:0] scaled_diff = {7'b0, diff} * 39'd100;
+    wire [38:0] imbalance_calc = (total != 33'd0) ? (scaled_diff / {6'b0, total}) : 39'd0;
+    assign imbalance = (imbalance_calc > 39'd100) ? 8'd100 : imbalance_calc[7:0];
+
+    assign t0_total = t0_count_reg;
+    assign t1_total = t1_count_reg;
+endmodule
+
+// Round-robin tracker
+module round_robin_tracker(
+    input clk,
+    input rst,
+
+    // Advance to next thread
+    input advance,
+
+    // Current selected thread
+    output current_thread
+);
+    wire thread_reg;
+    wire thread_next = advance ? ~thread_reg : thread_reg;
+
+    dff rr_ff(
+        .d(rst ? 1'b0 : thread_next),
+        .clk(clk),
+        .q(thread_reg),
+        .qn()
+    );
+
+    assign current_thread = thread_reg;
+endmodule
+
+// Fetch slot allocator
+// Divides 8 fetch slots between threads based on priority
+module fetch_slot_allocator(
+    input t0_higher_priority,
+    input t1_higher_priority,
+    input tie,
+    input [2:0] t0_state,
+    input [2:0] t1_state,
+    input smt_enabled,
+
+    // Fetch bandwidth allocation (0-8 slots per thread)
+    output [3:0] t0_slots,
+    output [3:0] t1_slots
+);
+    // Check thread eligibility
+    wire t0_can_fetch = (t0_state == `THREAD_RUNNING) | (t0_state == `THREAD_RECOVERING);
+    wire t1_can_fetch = (t1_state == `THREAD_RUNNING) | (t1_state == `THREAD_RECOVERING);
+
+    // SMT disabled: T0 gets all 8 slots
+    wire [3:0] t0_slots_smt_off = 4'd8;
+    wire [3:0] t1_slots_smt_off = 4'd0;
+
+    // Only one thread can fetch: it gets all 8 slots
+    wire [3:0] t0_slots_only = t0_can_fetch ? 4'd8 : 4'd0;
+    wire [3:0] t1_slots_only = t1_can_fetch ? 4'd8 : 4'd0;
+    wire one_thread_only = t0_can_fetch ^ t1_can_fetch;
+
+    // Both threads can fetch: split based on priority
+    // Higher priority: 5 slots, lower: 3 slots
+    // Tie: 4 slots each
+    wire [3:0] t0_slots_both = t0_higher_priority ? 4'd5 :
+                               t1_higher_priority ? 4'd3 :
+                               4'd4;  // tie
+    wire [3:0] t1_slots_both = t1_higher_priority ? 4'd5 :
+                               t0_higher_priority ? 4'd3 :
+                               4'd4;  // tie
+
+    // Select allocation
+    assign t0_slots = ~smt_enabled ? t0_slots_smt_off :
+                      one_thread_only ? t0_slots_only :
+                      t0_slots_both;
+
+    assign t1_slots = ~smt_enabled ? t1_slots_smt_off :
+                      one_thread_only ? t1_slots_only :
+                      t1_slots_both;
+endmodule
+
+// Decode slot allocator
+// Similar to fetch but for decode bandwidth
+module decode_slot_allocator(
+    input t0_higher_priority,
+    input t1_higher_priority,
+    input tie,
+    input [2:0] t0_state,
+    input [2:0] t1_state,
+    input smt_enabled,
+
+    // Decode bandwidth allocation (0-8 slots per thread)
+    output [3:0] t0_slots,
+    output [3:0] t1_slots
+);
+    wire t0_can_decode = (t0_state == `THREAD_RUNNING) | (t0_state == `THREAD_RECOVERING);
+    wire t1_can_decode = (t1_state == `THREAD_RUNNING) | (t1_state == `THREAD_RECOVERING);
+
+    wire one_thread_only = t0_can_decode ^ t1_can_decode;
+
+    // Similar logic to fetch allocator
+    wire [3:0] t0_base = ~smt_enabled ? 4'd8 :
+                         one_thread_only ? (t0_can_decode ? 4'd8 : 4'd0) :
+                         t0_higher_priority ? 4'd5 :
+                         t1_higher_priority ? 4'd3 : 4'd4;
+
+    wire [3:0] t1_base = ~smt_enabled ? 4'd0 :
+                         one_thread_only ? (t1_can_decode ? 4'd8 : 4'd0) :
+                         t1_higher_priority ? 4'd5 :
+                         t0_higher_priority ? 4'd3 : 4'd4;
+
+    assign t0_slots = t0_base;
+    assign t1_slots = t1_base;
+endmodule
+
+// Issue slot allocator
+// For issue queue: competitive but with fairness consideration
+module issue_slot_allocator(
+    input [6:0] t0_iq_ready,     // T0 instructions ready to issue
+    input [6:0] t1_iq_ready,     // T1 instructions ready to issue
+    input t0_higher_priority,
+    input t1_higher_priority,
+    input smt_enabled,
+
+    // Issue slot allocation (0-10 slots total, variable per thread)
+    output [3:0] t0_slots,
+    output [3:0] t1_slots
+);
+    // Total issue bandwidth: 10 ports
+    // Allocate proportionally to ready instructions with priority bias
+
+    // Simplified: if one thread has more ready, give it more slots
+    // But limit to what's actually ready
+    wire t0_has_more = (t0_iq_ready > t1_iq_ready);
+    wire t1_has_more = (t1_iq_ready > t0_iq_ready);
+
+    // Base allocation: 5/5 split
+    // With priority: 6/4 split
+    // With ready imbalance: proportional
+
+    wire [3:0] t0_base = ~smt_enabled ? 4'd10 :
+                         (t0_has_more & t0_higher_priority) ? 4'd7 :
+                         (t0_has_more) ? 4'd6 :
+                         (t0_higher_priority) ? 4'd6 :
+                         (t1_has_more & t1_higher_priority) ? 4'd3 :
+                         (t1_has_more) ? 4'd4 : 4'd5;
+
+    wire [3:0] t1_base = ~smt_enabled ? 4'd0 :
+                         (t1_has_more & t1_higher_priority) ? 4'd7 :
+                         (t1_has_more) ? 4'd6 :
+                         (t1_higher_priority) ? 4'd6 :
+                         (t0_has_more & t0_higher_priority) ? 4'd3 :
+                         (t0_has_more) ? 4'd4 : 4'd5;
+
+    // Limit to ready count
+    wire [3:0] t0_ready_capped = (t0_iq_ready > 7'd10) ? 4'd10 : t0_iq_ready[3:0];
+    wire [3:0] t1_ready_capped = (t1_iq_ready > 7'd10) ? 4'd10 : t1_iq_ready[3:0];
+
+    assign t0_slots = (t0_base < t0_ready_capped) ? t0_base : t0_ready_capped;
+    assign t1_slots = (t1_base < t1_ready_capped) ? t1_base : t1_ready_capped;
+endmodule
+
+// Complete thread scheduler
+module thread_scheduler(
+    input clk,
+    input rst,
+    input smt_enabled,
+
+    // Scheduling policy selection
+    input [2:0] policy,
+
+    // Thread states
+    input [2:0] t0_state,
+    input [2:0] t1_state,
+
+    // In-flight counts (for ICOUNT)
+    input [7:0] t0_inflight,
+    input [7:0] t1_inflight,
+
+    // Stall information (for stall-based)
+    input [3:0] t0_stall_reason,
+    input [3:0] t1_stall_reason,
+    input [15:0] t0_stall_cycles,
+    input [15:0] t1_stall_cycles,
+
+    // Retirement counts (for fair share)
+    input [3:0] t0_retired,
+    input [3:0] t1_retired,
+    input retire_valid,
+
+    // IQ ready counts (for issue allocation)
+    input [6:0] t0_iq_ready,
+    input [6:0] t1_iq_ready,
+
+    // Outputs: priority decisions
+    output t0_fetch_priority,
+    output t1_fetch_priority,
+    output [3:0] t0_fetch_slots,
+    output [3:0] t1_fetch_slots,
+    output [3:0] t0_decode_slots,
+    output [3:0] t1_decode_slots,
+    output [3:0] t0_issue_slots,
+    output [3:0] t1_issue_slots,
+
+    // Fairness metrics
+    output [31:0] t0_retired_total,
+    output [31:0] t1_retired_total,
+    output [7:0] fairness_imbalance
+);
+    // ICOUNT priority
+    wire icount_t0_high, icount_t1_high, icount_tie;
+    icount_priority icount(
+        .t0_inflight(t0_inflight),
+        .t1_inflight(t1_inflight),
+        .t0_state(t0_state),
+        .t1_state(t1_state),
+        .t0_higher_priority(icount_t0_high),
+        .t1_higher_priority(icount_t1_high),
+        .tie(icount_tie)
+    );
+
+    // Stall-based priority
+    wire stall_t0_high, stall_t1_high, stall_tie;
+    stall_based_priority stall_pri(
+        .t0_state(t0_state),
+        .t1_state(t1_state),
+        .t0_stall_reason(t0_stall_reason),
+        .t1_stall_reason(t1_stall_reason),
+        .t0_stall_cycles(t0_stall_cycles),
+        .t1_stall_cycles(t1_stall_cycles),
+        .t0_higher_priority(stall_t0_high),
+        .t1_higher_priority(stall_t1_high),
+        .tie(stall_tie)
+    );
+
+    // Flush recovery priority
+    wire flush_t0_high, flush_t1_high, flush_tie;
+    flush_recovery_priority flush_pri(
+        .t0_state(t0_state),
+        .t1_state(t1_state),
+        .t0_inflight(t0_inflight),
+        .t1_inflight(t1_inflight),
+        .t0_higher_priority(flush_t0_high),
+        .t1_higher_priority(flush_t1_high),
+        .tie(flush_tie)
+    );
+
+    // Fair share tracker
+    wire fair_t0_behind, fair_t1_behind;
+    fair_share_tracker fair(
+        .clk(clk),
+        .rst(rst),
+        .t0_retired(t0_retired),
+        .t1_retired(t1_retired),
+        .retire_valid(retire_valid),
+        .window_size(16'd1024),
+        .window_reset(1'b0),
+        .t0_behind(fair_t0_behind),
+        .t1_behind(fair_t1_behind),
+        .t0_total(t0_retired_total),
+        .t1_total(t1_retired_total),
+        .imbalance(fairness_imbalance)
+    );
+
+    // Round-robin tracker
+    wire rr_current;
+    round_robin_tracker rr(
+        .clk(clk),
+        .rst(rst),
+        .advance(1'b1),  // Advance every cycle
+        .current_thread(rr_current)
+    );
+
+    // Select priority based on policy
+    wire t0_high, t1_high, selected_tie;
+
+    assign t0_high = (policy == `POLICY_ICOUNT) ? icount_t0_high :
+                     (policy == `POLICY_STALL_BASED) ? stall_t0_high :
+                     (policy == `POLICY_FLUSH_RECOV) ? flush_t0_high :
+                     (policy == `POLICY_FAIR_SHARE) ? fair_t0_behind :
+                     (policy == `POLICY_ROUND_ROBIN) ? ~rr_current :
+                     icount_t0_high;  // Default to ICOUNT
+
+    assign t1_high = (policy == `POLICY_ICOUNT) ? icount_t1_high :
+                     (policy == `POLICY_STALL_BASED) ? stall_t1_high :
+                     (policy == `POLICY_FLUSH_RECOV) ? flush_t1_high :
+                     (policy == `POLICY_FAIR_SHARE) ? fair_t1_behind :
+                     (policy == `POLICY_ROUND_ROBIN) ? rr_current :
+                     icount_t1_high;
+
+    assign selected_tie = (policy == `POLICY_ICOUNT) ? icount_tie :
+                          (policy == `POLICY_STALL_BASED) ? stall_tie :
+                          (policy == `POLICY_FLUSH_RECOV) ? flush_tie :
+                          (policy == `POLICY_FAIR_SHARE) ? (~fair_t0_behind & ~fair_t1_behind) :
+                          (policy == `POLICY_ROUND_ROBIN) ? 1'b0 :
+                          icount_tie;
+
+    // Output priority flags
+    assign t0_fetch_priority = t0_high | (selected_tie & ~rr_current);
+    assign t1_fetch_priority = t1_high | (selected_tie & rr_current);
+
+    // Fetch slot allocation
+    fetch_slot_allocator fetch_alloc(
+        .t0_higher_priority(t0_fetch_priority),
+        .t1_higher_priority(t1_fetch_priority),
+        .tie(selected_tie),
+        .t0_state(t0_state),
+        .t1_state(t1_state),
+        .smt_enabled(smt_enabled),
+        .t0_slots(t0_fetch_slots),
+        .t1_slots(t1_fetch_slots)
+    );
+
+    // Decode slot allocation
+    decode_slot_allocator decode_alloc(
+        .t0_higher_priority(t0_fetch_priority),
+        .t1_higher_priority(t1_fetch_priority),
+        .tie(selected_tie),
+        .t0_state(t0_state),
+        .t1_state(t1_state),
+        .smt_enabled(smt_enabled),
+        .t0_slots(t0_decode_slots),
+        .t1_slots(t1_decode_slots)
+    );
+
+    // Issue slot allocation
+    issue_slot_allocator issue_alloc(
+        .t0_iq_ready(t0_iq_ready),
+        .t1_iq_ready(t1_iq_ready),
+        .t0_higher_priority(t0_fetch_priority),
+        .t1_higher_priority(t1_fetch_priority),
+        .smt_enabled(smt_enabled),
+        .t0_slots(t0_issue_slots),
+        .t1_slots(t1_issue_slots)
+    );
+endmodule
+
+// Top-level SMT controller (combines scheduler and partitioner)
+module smt_controller(
+    input clk,
+    input rst,
+    input smt_enabled,
+
+    // Scheduling policy
+    input [2:0] policy,
+
+    // Thread states from thread_state units
+    input [2:0] t0_state,
+    input [2:0] t1_state,
+    input [7:0] t0_inflight,
+    input [7:0] t1_inflight,
+    input [3:0] t0_stall_reason,
+    input [3:0] t1_stall_reason,
+    input [15:0] t0_stall_cycles,
+    input [15:0] t1_stall_cycles,
+
+    // Retirement
+    input [3:0] t0_retired,
+    input [3:0] t1_retired,
+    input retire_valid,
+
+    // IQ ready counts
+    input [6:0] t0_iq_ready,
+    input [6:0] t1_iq_ready,
+
+    // Priority outputs
+    output t0_fetch_priority,
+    output t1_fetch_priority,
+    output [3:0] t0_fetch_slots,
+    output [3:0] t1_fetch_slots,
+    output [3:0] t0_decode_slots,
+    output [3:0] t1_decode_slots,
+    output [3:0] t0_issue_slots,
+    output [3:0] t1_issue_slots,
+
+    // Fairness metrics
+    output [31:0] t0_retired_total,
+    output [31:0] t1_retired_total,
+    output [7:0] fairness_imbalance,
+
+    // Thread active signals
+    output t0_active,
+    output t1_active
+);
+    // Thread active when running or recovering
+    assign t0_active = (t0_state == `THREAD_RUNNING) | (t0_state == `THREAD_RECOVERING);
+    assign t1_active = smt_enabled & ((t1_state == `THREAD_RUNNING) | (t1_state == `THREAD_RECOVERING));
+
+    // Thread scheduler
+    thread_scheduler sched(
+        .clk(clk),
+        .rst(rst),
+        .smt_enabled(smt_enabled),
+        .policy(policy),
+        .t0_state(t0_state),
+        .t1_state(t1_state),
+        .t0_inflight(t0_inflight),
+        .t1_inflight(t1_inflight),
+        .t0_stall_reason(t0_stall_reason),
+        .t1_stall_reason(t1_stall_reason),
+        .t0_stall_cycles(t0_stall_cycles),
+        .t1_stall_cycles(t1_stall_cycles),
+        .t0_retired(t0_retired),
+        .t1_retired(t1_retired),
+        .retire_valid(retire_valid),
+        .t0_iq_ready(t0_iq_ready),
+        .t1_iq_ready(t1_iq_ready),
+        .t0_fetch_priority(t0_fetch_priority),
+        .t1_fetch_priority(t1_fetch_priority),
+        .t0_fetch_slots(t0_fetch_slots),
+        .t1_fetch_slots(t1_fetch_slots),
+        .t0_decode_slots(t0_decode_slots),
+        .t1_decode_slots(t1_decode_slots),
+        .t0_issue_slots(t0_issue_slots),
+        .t1_issue_slots(t1_issue_slots),
+        .t0_retired_total(t0_retired_total),
+        .t1_retired_total(t1_retired_total),
+        .fairness_imbalance(fairness_imbalance)
+    );
+endmodule

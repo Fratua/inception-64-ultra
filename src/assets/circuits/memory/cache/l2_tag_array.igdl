@@ -1,0 +1,308 @@
+// ABOUTME: L2 Unified Cache tag array per spec Section 5.3.
+// ABOUTME: 512 sets × 16 ways × 49-bit tags, MESI protocol, ~180K gates.
+
+// Single L2 tag entry
+module l2_tag_entry(
+    input clk,
+    input rst,
+
+    output valid,
+    output [48:0] tag,
+    output [1:0] mesi_state,
+    output [3:0] lru,          // 4 bits for 16-way
+
+    input write_en,
+    input [48:0] write_tag,
+    input [1:0] write_mesi,
+    input [3:0] write_lru,
+
+    input mesi_update_en,
+    input [1:0] mesi_new,
+
+    input invalidate
+);
+    wire [1:0] mesi_reg;
+    assign valid = (mesi_reg != 2'b00);
+
+    wire [1:0] next_mesi = invalidate ? 2'b00 :
+                          mesi_update_en ? mesi_new :
+                          write_en ? write_mesi :
+                          mesi_reg;
+
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        dff mesi_ff(.d(next_mesi[bit]), .clk(clk), .q(mesi_reg[bit]), .qn());
+    end endgenerate
+    assign mesi_state = mesi_reg;
+
+    wire [48:0] tag_reg;
+    generate for (bit = 0; bit < 49; bit = bit + 1) begin
+        wire d = write_en ? write_tag[bit] : tag_reg[bit];
+        dff tag_ff(.d(d), .clk(clk), .q(tag_reg[bit]), .qn());
+    end endgenerate
+    assign tag = tag_reg;
+
+    wire [3:0] lru_reg;
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        wire d = write_en ? write_lru[bit] : lru_reg[bit];
+        dff lru_ff(.d(d), .clk(clk), .q(lru_reg[bit]), .qn());
+    end endgenerate
+    assign lru = lru_reg;
+endmodule
+
+// L2 tag set with 16 ways
+module l2_tag_set(
+    input clk,
+    input rst,
+
+    input [48:0] lookup_tag,
+    output hit,
+    output [3:0] hit_way,
+
+    output [15:0] way_valid,
+    output [48:0] way_tags[15:0],
+    output [1:0] way_mesi[15:0],
+    output [3:0] way_lru[15:0],
+
+    input write_en,
+    input [3:0] write_way,
+    input [48:0] write_tag,
+    input [1:0] write_mesi,
+
+    input lru_update_en,
+    input [3:0] lru_update_way,
+
+    input mesi_update_en,
+    input [3:0] mesi_update_way,
+    input [1:0] mesi_new,
+
+    input invalidate_en,
+    input [3:0] invalidate_way
+);
+    wire [15:0] valid_bits;
+    wire [48:0] tags[15:0];
+    wire [1:0] mesis[15:0];
+    wire [3:0] lrus[15:0];
+
+    generate for (w = 0; w < 16; w = w + 1) begin
+        wire way_write = write_en & (write_way == w);
+        wire way_mesi_upd = mesi_update_en & (mesi_update_way == w);
+        wire way_invalidate = invalidate_en & (invalidate_way == w);
+
+        wire [3:0] old_lru = lrus[w];
+        wire [3:0] accessed_lru = lrus[lru_update_way];
+        wire [3:0] new_lru = lru_update_en ?
+            ((w == lru_update_way) ? 4'd15 :
+             (old_lru > accessed_lru) ? (old_lru - 4'd1) : old_lru) :
+            old_lru;
+
+        l2_tag_entry entry(
+            .clk(clk),
+            .rst(rst),
+            .valid(valid_bits[w]),
+            .tag(tags[w]),
+            .mesi_state(mesis[w]),
+            .lru(lrus[w]),
+            .write_en(way_write),
+            .write_tag(write_tag),
+            .write_mesi(write_mesi),
+            .write_lru(4'd15),
+            .mesi_update_en(way_mesi_upd | lru_update_en),
+            .mesi_new(way_mesi_upd ? mesi_new : mesis[w]),
+            .invalidate(way_invalidate)
+        );
+
+        assign way_valid[w] = valid_bits[w];
+        assign way_tags[w] = tags[w];
+        assign way_mesi[w] = mesis[w];
+        assign way_lru[w] = lrus[w];
+    end endgenerate
+
+    // Tag comparison
+    wire [15:0] tag_match;
+    generate for (w = 0; w < 16; w = w + 1) begin
+        assign tag_match[w] = valid_bits[w] & (tags[w] == lookup_tag);
+    end endgenerate
+
+    assign hit = |tag_match;
+    assign hit_way = tag_match[0] ? 4'd0 : tag_match[1] ? 4'd1 :
+                    tag_match[2] ? 4'd2 : tag_match[3] ? 4'd3 :
+                    tag_match[4] ? 4'd4 : tag_match[5] ? 4'd5 :
+                    tag_match[6] ? 4'd6 : tag_match[7] ? 4'd7 :
+                    tag_match[8] ? 4'd8 : tag_match[9] ? 4'd9 :
+                    tag_match[10] ? 4'd10 : tag_match[11] ? 4'd11 :
+                    tag_match[12] ? 4'd12 : tag_match[13] ? 4'd13 :
+                    tag_match[14] ? 4'd14 : tag_match[15] ? 4'd15 : 4'd0;
+endmodule
+
+// LRU victim selector for 16-way
+module l2_lru_victim(
+    input [15:0] way_valid,
+    input [1:0] way_mesi[15:0],
+    input [3:0] way_lru[15:0],
+    output [3:0] victim_way,
+    output victim_dirty,
+    output has_invalid
+);
+    assign has_invalid = ~(&way_valid);
+
+    // Find first invalid
+    wire [3:0] first_invalid = ~way_valid[0] ? 4'd0 : ~way_valid[1] ? 4'd1 :
+                               ~way_valid[2] ? 4'd2 : ~way_valid[3] ? 4'd3 :
+                               ~way_valid[4] ? 4'd4 : ~way_valid[5] ? 4'd5 :
+                               ~way_valid[6] ? 4'd6 : ~way_valid[7] ? 4'd7 :
+                               ~way_valid[8] ? 4'd8 : ~way_valid[9] ? 4'd9 :
+                               ~way_valid[10] ? 4'd10 : ~way_valid[11] ? 4'd11 :
+                               ~way_valid[12] ? 4'd12 : ~way_valid[13] ? 4'd13 :
+                               ~way_valid[14] ? 4'd14 : 4'd15;
+
+    // Tree comparison for LRU (16-way)
+    wire [3:0] cmp[7:0];
+    wire [3:0] val[7:0];
+
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign cmp[i] = (way_lru[i*2] <= way_lru[i*2+1]) ? (i*2) : (i*2+1);
+        assign val[i] = (way_lru[i*2] <= way_lru[i*2+1]) ? way_lru[i*2] : way_lru[i*2+1];
+    end endgenerate
+
+    wire [3:0] cmp2[3:0];
+    wire [3:0] val2[3:0];
+
+    generate for (i = 0; i < 4; i = i + 1) begin
+        assign cmp2[i] = (val[i*2] <= val[i*2+1]) ? cmp[i*2] : cmp[i*2+1];
+        assign val2[i] = (val[i*2] <= val[i*2+1]) ? val[i*2] : val[i*2+1];
+    end endgenerate
+
+    wire [3:0] cmp3[1:0];
+    wire [3:0] val3[1:0];
+
+    generate for (i = 0; i < 2; i = i + 1) begin
+        assign cmp3[i] = (val2[i*2] <= val2[i*2+1]) ? cmp2[i*2] : cmp2[i*2+1];
+        assign val3[i] = (val2[i*2] <= val2[i*2+1]) ? val2[i*2] : val2[i*2+1];
+    end endgenerate
+
+    wire [3:0] lru_way = (val3[0] <= val3[1]) ? cmp3[0] : cmp3[1];
+
+    assign victim_way = has_invalid ? first_invalid : lru_way;
+
+    wire [1:0] selected_mesi = has_invalid ? 2'b00 : way_mesi[lru_way];
+    assign victim_dirty = (selected_mesi == 2'b11);
+endmodule
+
+// Complete L2 tag array (512 sets × 16 ways)
+module l2_tag_array(
+    input clk,
+    input rst,
+
+    // Lookup interface
+    input lookup_valid,
+    input [63:0] lookup_addr,
+    output reg hit,
+    output reg [3:0] hit_way,
+    output reg [8:0] hit_set,
+
+    // Victim info
+    output reg [3:0] victim_way,
+    output reg victim_dirty,
+    output reg [48:0] victim_tag,
+
+    // Fill interface
+    input fill_en,
+    input [8:0] fill_set,
+    input [3:0] fill_way,
+    input [48:0] fill_tag,
+    input [1:0] fill_mesi,
+
+    // MESI update
+    input mesi_update_en,
+    input [8:0] mesi_set,
+    input [3:0] mesi_way,
+    input [1:0] mesi_new,
+
+    // Invalidate
+    input invalidate_en,
+    input [8:0] invalidate_set,
+    input [3:0] invalidate_way,
+
+    input flush_all
+);
+    // Address decomposition: [63:15] = tag (49 bits), [14:6] = set (9 bits)
+    wire [48:0] addr_tag = lookup_addr[63:15];
+    wire [8:0] addr_set = lookup_addr[14:6];
+
+    // Per-set storage (512 sets)
+    wire [511:0] set_hit;
+    wire [3:0] set_hit_way[511:0];
+    wire [15:0] set_valid[511:0];
+    wire [48:0] set_tags[511:0][15:0];
+    wire [1:0] set_mesi[511:0][15:0];
+    wire [3:0] set_lru[511:0][15:0];
+
+    generate for (s = 0; s < 512; s = s + 1) begin
+        wire set_selected = (addr_set == s);
+        wire set_fill = fill_en & (fill_set == s);
+        wire set_mesi_upd = mesi_update_en & (mesi_set == s);
+        wire set_invalidate = invalidate_en & (invalidate_set == s);
+        wire set_flush = flush_all;
+
+        wire lru_upd = set_selected & lookup_valid & set_hit[s];
+
+        l2_tag_set tag_set(
+            .clk(clk),
+            .rst(rst | set_flush),
+            .lookup_tag(addr_tag),
+            .hit(set_hit[s]),
+            .hit_way(set_hit_way[s]),
+            .way_valid(set_valid[s]),
+            .way_tags(set_tags[s]),
+            .way_mesi(set_mesi[s]),
+            .way_lru(set_lru[s]),
+            .write_en(set_fill),
+            .write_way(fill_way),
+            .write_tag(fill_tag),
+            .write_mesi(fill_mesi),
+            .lru_update_en(lru_upd),
+            .lru_update_way(set_hit_way[s]),
+            .mesi_update_en(set_mesi_upd),
+            .mesi_update_way(mesi_way),
+            .mesi_new(mesi_new),
+            .invalidate_en(set_invalidate),
+            .invalidate_way(invalidate_way)
+        );
+    end endgenerate
+
+    // Result mux
+    wire mux_hit = set_hit[addr_set];
+    wire [3:0] mux_hit_way = set_hit_way[addr_set];
+
+    // Victim selection
+    wire [3:0] sel_victim_way;
+    wire sel_victim_dirty;
+    wire sel_has_invalid;
+
+    l2_lru_victim victim_sel(
+        .way_valid(set_valid[addr_set]),
+        .way_mesi(set_mesi[addr_set]),
+        .way_lru(set_lru[addr_set]),
+        .victim_way(sel_victim_way),
+        .victim_dirty(sel_victim_dirty),
+        .has_invalid(sel_has_invalid)
+    );
+
+    // Pipeline registers
+    dff hit_ff(.d(lookup_valid & mux_hit), .clk(clk), .q(hit), .qn());
+
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        dff hw_ff(.d(mux_hit_way[bit]), .clk(clk), .q(hit_way[bit]), .qn());
+        dff vw_ff(.d(sel_victim_way[bit]), .clk(clk), .q(victim_way[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 9; bit = bit + 1) begin
+        dff hs_ff(.d(addr_set[bit]), .clk(clk), .q(hit_set[bit]), .qn());
+    end endgenerate
+
+    dff vd_ff(.d(sel_victim_dirty), .clk(clk), .q(victim_dirty), .qn());
+
+    generate for (bit = 0; bit < 49; bit = bit + 1) begin
+        dff vt_ff(.d(set_tags[addr_set][sel_victim_way][bit]), .clk(clk), .q(victim_tag[bit]), .qn());
+    end endgenerate
+endmodule

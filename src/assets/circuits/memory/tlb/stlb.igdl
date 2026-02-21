@@ -1,0 +1,416 @@
+// ABOUTME: Shared TLB (STLB) per spec Section 5.4.
+// ABOUTME: 2048 entries, 8-way set-associative, 4-cycle latency, ~40K gates.
+
+// 8-way TLB set for STLB
+module stlb_set(
+    input clk,
+    input rst,
+
+    // Lookup
+    input [35:0] lookup_vpn,
+    input [15:0] lookup_asid,
+    output hit,
+    output [2:0] hit_way,
+
+    // Entry outputs
+    output [7:0] way_valid,
+    output [43:0] way_ppn[7:0],
+    output [1:0] way_ps[7:0],
+    output [7:0] way_read,
+    output [7:0] way_write,
+    output [7:0] way_exec,
+    output [7:0] way_user,
+    output [7:0] way_global,
+    output [7:0] way_dirty,
+
+    // Fill
+    input fill_en,
+    input [2:0] fill_way,
+    input [35:0] fill_vpn,
+    input [43:0] fill_ppn,
+    input [15:0] fill_asid,
+    input [1:0] fill_ps,
+    input fill_global,
+    input fill_read,
+    input fill_write,
+    input fill_exec,
+    input fill_user,
+    input fill_accessed,
+    input fill_dirty,
+
+    // LRU update
+    input lru_update_en,
+    input [2:0] lru_access_way,
+
+    // Invalidate
+    input invalidate_en,
+    input [2:0] invalidate_way,
+
+    // Victim way
+    output [2:0] victim_way
+);
+    // 8 entries
+    wire [7:0] valid;
+    wire [35:0] vpns[7:0];
+    wire [43:0] ppns[7:0];
+    wire [15:0] asids[7:0];
+    wire [1:0] pss[7:0];
+    wire [7:0] globals;
+    wire [7:0] reads;
+    wire [7:0] writes;
+    wire [7:0] execs;
+    wire [7:0] users;
+    wire [7:0] dirtys;
+    wire [5:0] lrus[7:0];
+
+    generate for (w = 0; w < 8; w = w + 1) begin
+        wire way_fill = fill_en & (fill_way == w);
+        wire way_inv = invalidate_en & (invalidate_way == w);
+
+        // LRU update
+        wire [5:0] old_lru = lrus[w];
+        wire [5:0] accessed_lru = lrus[lru_access_way];
+        wire [5:0] new_lru = lru_update_en ?
+            ((w == lru_access_way) ? 6'd7 :
+             (old_lru > accessed_lru) ? (old_lru - 6'd1) : old_lru) :
+            old_lru;
+
+        tlb_entry entry(
+            .clk(clk),
+            .rst(rst),
+            .valid(valid[w]),
+            .vpn(vpns[w]),
+            .ppn(ppns[w]),
+            .asid(asids[w]),
+            .page_size(pss[w]),
+            .global_bit(globals[w]),
+            .perm_read(reads[w]),
+            .perm_write(writes[w]),
+            .perm_exec(execs[w]),
+            .perm_user(users[w]),
+            .accessed(),
+            .dirty(dirtys[w]),
+            .lru(lrus[w]),
+            .write_en(way_fill),
+            .write_vpn(fill_vpn),
+            .write_ppn(fill_ppn),
+            .write_asid(fill_asid),
+            .write_page_size(fill_ps),
+            .write_global(fill_global),
+            .write_read(fill_read),
+            .write_write(fill_write),
+            .write_exec(fill_exec),
+            .write_user(fill_user),
+            .write_accessed(fill_accessed),
+            .write_dirty(fill_dirty),
+            .write_lru(6'd7),
+            .lru_update_en(lru_update_en),
+            .lru_new(new_lru),
+            .set_accessed(1'b0),
+            .set_dirty(1'b0),
+            .invalidate(way_inv)
+        );
+
+        assign way_valid[w] = valid[w];
+        assign way_ppn[w] = ppns[w];
+        assign way_ps[w] = pss[w];
+        assign way_read[w] = reads[w];
+        assign way_write[w] = writes[w];
+        assign way_exec[w] = execs[w];
+        assign way_user[w] = users[w];
+        assign way_global[w] = globals[w];
+        assign way_dirty[w] = dirtys[w];
+    end endgenerate
+
+    // CAM lookup
+    tlb_cam_8way cam(
+        .entry_valid(valid),
+        .entry_vpn(vpns),
+        .entry_asid(asids),
+        .entry_page_size(pss),
+        .entry_global(globals),
+        .lookup_vpn(lookup_vpn),
+        .lookup_asid(lookup_asid),
+        .hit(hit),
+        .hit_way(hit_way)
+    );
+
+    // Victim selection
+    wire has_invalid = ~(&valid);
+    wire [2:0] first_invalid = ~valid[0] ? 3'd0 : ~valid[1] ? 3'd1 :
+                               ~valid[2] ? 3'd2 : ~valid[3] ? 3'd3 :
+                               ~valid[4] ? 3'd4 : ~valid[5] ? 3'd5 :
+                               ~valid[6] ? 3'd6 : 3'd7;
+
+    // LRU victim (tree comparison)
+    wire [2:0] cmp01 = (lrus[0] <= lrus[1]) ? 3'd0 : 3'd1;
+    wire [2:0] cmp23 = (lrus[2] <= lrus[3]) ? 3'd2 : 3'd3;
+    wire [2:0] cmp45 = (lrus[4] <= lrus[5]) ? 3'd4 : 3'd5;
+    wire [2:0] cmp67 = (lrus[6] <= lrus[7]) ? 3'd6 : 3'd7;
+
+    wire [5:0] val01 = (lrus[0] <= lrus[1]) ? lrus[0] : lrus[1];
+    wire [5:0] val23 = (lrus[2] <= lrus[3]) ? lrus[2] : lrus[3];
+    wire [5:0] val45 = (lrus[4] <= lrus[5]) ? lrus[4] : lrus[5];
+    wire [5:0] val67 = (lrus[6] <= lrus[7]) ? lrus[6] : lrus[7];
+
+    wire [2:0] cmp0123 = (val01 <= val23) ? cmp01 : cmp23;
+    wire [2:0] cmp4567 = (val45 <= val67) ? cmp45 : cmp67;
+
+    wire [5:0] val0123 = (val01 <= val23) ? val01 : val23;
+    wire [5:0] val4567 = (val45 <= val67) ? val45 : val67;
+
+    wire [2:0] lru_way = (val0123 <= val4567) ? cmp0123 : cmp4567;
+
+    assign victim_way = has_invalid ? first_invalid : lru_way;
+endmodule
+
+// Complete STLB (256 sets × 8 ways = 2048 entries)
+module stlb(
+    input clk,
+    input rst,
+
+    // Lookup interface (4-cycle latency)
+    input lookup_valid,
+    input [47:0] lookup_vaddr,
+    input [15:0] lookup_asid,
+    input [1:0] access_type,    // 0=load, 1=store, 2=fetch
+    input supervisor_mode,
+
+    // Lookup result
+    output reg hit,
+    output reg [43:0] ppn,
+    output reg [1:0] page_size,
+    output reg perm_read,
+    output reg perm_write,
+    output reg perm_exec,
+    output reg exception,
+    output reg [3:0] exc_cause,
+
+    // Fill from page walker
+    input fill_valid,
+    input [35:0] fill_vpn,
+    input [43:0] fill_ppn,
+    input [15:0] fill_asid,
+    input [1:0] fill_page_size,
+    input fill_global,
+    input fill_read,
+    input fill_write,
+    input fill_exec,
+    input fill_user,
+    input fill_accessed,
+    input fill_dirty,
+
+    // Invalidate
+    input invalidate_valid,
+    input invalidate_all,
+    input invalidate_asid_only,
+    input [35:0] invalidate_vpn,
+    input [15:0] invalidate_asid,
+
+    // Miss to page walker
+    output miss_valid,
+    output [47:0] miss_vaddr,
+    output [15:0] miss_asid,
+    output [1:0] miss_access_type
+);
+    // Address decomposition
+    wire [35:0] va_vpn = lookup_vaddr[47:12];
+    wire [7:0] set_idx = va_vpn[7:0];  // 8 bits for 256 sets
+
+    // Pipeline stage 1
+    wire s1_valid;
+    wire [35:0] s1_vpn;
+    wire [15:0] s1_asid;
+    wire [7:0] s1_set;
+    wire [1:0] s1_access;
+    wire s1_super;
+
+    dff s1_valid_ff(.d(lookup_valid), .clk(clk), .q(s1_valid), .qn());
+    generate for (bit = 0; bit < 36; bit = bit + 1) begin
+        dff s1_vpn_ff(.d(va_vpn[bit]), .clk(clk), .q(s1_vpn[bit]), .qn());
+    end endgenerate
+    generate for (bit = 0; bit < 16; bit = bit + 1) begin
+        dff s1_asid_ff(.d(lookup_asid[bit]), .clk(clk), .q(s1_asid[bit]), .qn());
+    end endgenerate
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        dff s1_set_ff(.d(set_idx[bit]), .clk(clk), .q(s1_set[bit]), .qn());
+    end endgenerate
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        dff s1_access_ff(.d(access_type[bit]), .clk(clk), .q(s1_access[bit]), .qn());
+    end endgenerate
+    dff s1_super_ff(.d(supervisor_mode), .clk(clk), .q(s1_super), .qn());
+
+    // Pipeline stage 2
+    wire s2_valid;
+    wire [35:0] s2_vpn;
+    wire [15:0] s2_asid;
+    wire [7:0] s2_set;
+    wire [1:0] s2_access;
+    wire s2_super;
+
+    dff s2_valid_ff(.d(s1_valid), .clk(clk), .q(s2_valid), .qn());
+    generate for (bit = 0; bit < 36; bit = bit + 1) begin
+        dff s2_vpn_ff(.d(s1_vpn[bit]), .clk(clk), .q(s2_vpn[bit]), .qn());
+    end endgenerate
+    generate for (bit = 0; bit < 16; bit = bit + 1) begin
+        dff s2_asid_ff(.d(s1_asid[bit]), .clk(clk), .q(s2_asid[bit]), .qn());
+    end endgenerate
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        dff s2_set_ff(.d(s1_set[bit]), .clk(clk), .q(s2_set[bit]), .qn());
+    end endgenerate
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        dff s2_access_ff(.d(s1_access[bit]), .clk(clk), .q(s2_access[bit]), .qn());
+    end endgenerate
+    dff s2_super_ff(.d(s1_super), .clk(clk), .q(s2_super), .qn());
+
+    // Set storage (256 sets)
+    wire [255:0] set_hit;
+    wire [2:0] set_hit_way[255:0];
+    wire [7:0] set_valid[255:0];
+    wire [43:0] set_ppn[255:0][7:0];
+    wire [1:0] set_ps[255:0][7:0];
+    wire [7:0] set_read[255:0];
+    wire [7:0] set_write[255:0];
+    wire [7:0] set_exec[255:0];
+    wire [7:0] set_user[255:0];
+    wire [7:0] set_dirty[255:0];
+    wire [2:0] set_victim[255:0];
+
+    wire [7:0] fill_set_idx = fill_vpn[7:0];
+
+    generate for (s = 0; s < 256; s = s + 1) begin
+        wire set_fill = fill_valid & (fill_set_idx == s);
+        wire set_lookup = s2_valid & (s2_set == s);
+
+        stlb_set tlb_set(
+            .clk(clk),
+            .rst(rst),
+            .lookup_vpn(s2_vpn),
+            .lookup_asid(s2_asid),
+            .hit(set_hit[s]),
+            .hit_way(set_hit_way[s]),
+            .way_valid(set_valid[s]),
+            .way_ppn(set_ppn[s]),
+            .way_ps(set_ps[s]),
+            .way_read(set_read[s]),
+            .way_write(set_write[s]),
+            .way_exec(set_exec[s]),
+            .way_user(set_user[s]),
+            .way_global(),
+            .way_dirty(set_dirty[s]),
+            .fill_en(set_fill),
+            .fill_way(set_victim[s]),
+            .fill_vpn(fill_vpn),
+            .fill_ppn(fill_ppn),
+            .fill_asid(fill_asid),
+            .fill_ps(fill_page_size),
+            .fill_global(fill_global),
+            .fill_read(fill_read),
+            .fill_write(fill_write),
+            .fill_exec(fill_exec),
+            .fill_user(fill_user),
+            .fill_accessed(fill_accessed),
+            .fill_dirty(fill_dirty),
+            .lru_update_en(set_lookup & set_hit[s]),
+            .lru_access_way(set_hit_way[s]),
+            .invalidate_en(invalidate_valid & invalidate_all),
+            .invalidate_way(3'd0),
+            .victim_way(set_victim[s])
+        );
+    end endgenerate
+
+    // Pipeline stage 3: Result mux
+    wire s3_valid;
+    wire [35:0] s3_vpn;
+    wire [7:0] s3_set;
+    wire [1:0] s3_access;
+    wire s3_super;
+    wire s3_cam_hit;
+    wire [2:0] s3_way;
+
+    wire mux_hit = set_hit[s2_set];
+    wire [2:0] mux_way = set_hit_way[s2_set];
+
+    dff s3_valid_ff(.d(s2_valid), .clk(clk), .q(s3_valid), .qn());
+    generate for (bit = 0; bit < 36; bit = bit + 1) begin
+        dff s3_vpn_ff(.d(s2_vpn[bit]), .clk(clk), .q(s3_vpn[bit]), .qn());
+    end endgenerate
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        dff s3_set_ff(.d(s2_set[bit]), .clk(clk), .q(s3_set[bit]), .qn());
+    end endgenerate
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        dff s3_access_ff(.d(s2_access[bit]), .clk(clk), .q(s3_access[bit]), .qn());
+    end endgenerate
+    dff s3_super_ff(.d(s2_super), .clk(clk), .q(s3_super), .qn());
+    dff s3_hit_ff(.d(mux_hit), .clk(clk), .q(s3_cam_hit), .qn());
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff s3_way_ff(.d(mux_way[bit]), .clk(clk), .q(s3_way[bit]), .qn());
+    end endgenerate
+
+    // Stage 4: Permission check and output
+    wire [43:0] s3_ppn = set_ppn[s3_set][s3_way];
+    wire [1:0] s3_ps = set_ps[s3_set][s3_way];
+    wire s3_read = set_read[s3_set][s3_way];
+    wire s3_write = set_write[s3_set][s3_way];
+    wire s3_exec = set_exec[s3_set][s3_way];
+    wire s3_user = set_user[s3_set][s3_way];
+    wire s3_dirty = set_dirty[s3_set][s3_way];
+
+    // PPN composition
+    wire [43:0] composed_ppn;
+    ppn_compose ppn_comp(
+        .entry_ppn(s3_ppn),
+        .va_vpn(s3_vpn),
+        .page_size(s3_ps),
+        .final_ppn(composed_ppn)
+    );
+
+    // Permission checks
+    wire is_load = (s3_access == 2'd0);
+    wire is_store = (s3_access == 2'd1);
+    wire is_fetch = (s3_access == 2'd2);
+
+    wire can_read = s3_read | s3_write;
+    wire can_write = s3_write;
+    wire can_exec = s3_exec;
+
+    wire load_fault = is_load & ~can_read;
+    wire store_fault = is_store & ~can_write;
+    wire fetch_fault = is_fetch & ~can_exec;
+    wire dirty_fault = is_store & can_write & ~s3_dirty;
+    wire user_fault = ~s3_super & ~s3_user;
+
+    wire perm_fault = load_fault | store_fault | fetch_fault | user_fault;
+
+    // Output registers
+    wire next_hit = s3_valid & s3_cam_hit & ~perm_fault & ~dirty_fault;
+    wire next_exc = s3_valid & s3_cam_hit & (perm_fault | dirty_fault);
+    wire [3:0] next_cause = fetch_fault ? 4'd12 :
+                           load_fault ? 4'd13 :
+                           (store_fault | dirty_fault) ? 4'd15 :
+                           user_fault ? (is_fetch ? 4'd12 : is_store ? 4'd15 : 4'd13) :
+                           4'd0;
+
+    dff out_hit_ff(.d(next_hit), .clk(clk), .q(hit), .qn());
+    dff out_exc_ff(.d(next_exc), .clk(clk), .q(exception), .qn());
+
+    generate for (bit = 0; bit < 44; bit = bit + 1) begin
+        dff out_ppn_ff(.d(composed_ppn[bit]), .clk(clk), .q(ppn[bit]), .qn());
+    end endgenerate
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        dff out_ps_ff(.d(s3_ps[bit]), .clk(clk), .q(page_size[bit]), .qn());
+    end endgenerate
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        dff out_cause_ff(.d(next_cause[bit]), .clk(clk), .q(exc_cause[bit]), .qn());
+    end endgenerate
+
+    dff out_r_ff(.d(can_read), .clk(clk), .q(perm_read), .qn());
+    dff out_w_ff(.d(can_write), .clk(clk), .q(perm_write), .qn());
+    dff out_x_ff(.d(can_exec), .clk(clk), .q(perm_exec), .qn());
+
+    // Miss output
+    assign miss_valid = s3_valid & ~s3_cam_hit;
+    assign miss_vaddr = {s3_vpn, 12'b0};
+    assign miss_asid = 16'd0;  // Captured earlier
+    assign miss_access_type = s3_access;
+endmodule

@@ -1,0 +1,152 @@
+// ABOUTME: DRAM bank state tracker per spec Section 5.4.
+// ABOUTME: Tracks row buffer state for each bank (16 banks × 2 ranks), ~8K gates.
+
+// Single bank state machine
+module dram_bank_state(
+    input clk,
+    input rst,
+
+    // Current state
+    output [1:0] state,       // 00=Idle, 01=Active, 10=Precharging, 11=Refreshing
+    output [16:0] open_row,   // Currently open row (17 bits for 128K rows)
+    output row_valid,         // Row buffer contains valid data
+
+    // Commands
+    input activate,           // ACT command issued
+    input [16:0] act_row,     // Row to activate
+    input precharge,          // PRE command issued
+    input refresh,            // REF command issued
+
+    // Timing counters
+    output [9:0] act_counter,  // Cycles since last ACT
+    output [9:0] pre_counter,  // Cycles since last PRE
+    output [9:0] ref_counter   // Cycles since last REF
+);
+    // State register
+    wire [1:0] state_reg;
+    wire [1:0] next_state = refresh ? 2'b11 :
+                           precharge ? 2'b10 :
+                           activate ? 2'b01 :
+                           // Auto-transition from precharging to idle
+                           (state_reg == 2'b10) & (pre_counter >= 10'd14) ? 2'b00 :
+                           // Auto-transition from refreshing to idle
+                           (state_reg == 2'b11) & (ref_counter >= 10'd350) ? 2'b00 :
+                           state_reg;
+
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        dff state_ff(.d(next_state[bit]), .clk(clk), .q(state_reg[bit]), .qn());
+    end endgenerate
+    assign state = state_reg;
+
+    // Open row register
+    wire [16:0] open_row_reg;
+    generate for (bit = 0; bit < 17; bit = bit + 1) begin
+        wire d = activate ? act_row[bit] : open_row_reg[bit];
+        dff row_ff(.d(d), .clk(clk), .q(open_row_reg[bit]), .qn());
+    end endgenerate
+    assign open_row = open_row_reg;
+
+    // Row valid (active state with settled timing)
+    wire row_valid_reg;
+    wire next_row_valid = activate ? 1'b0 :  // Invalid during activation
+                         precharge ? 1'b0 :
+                         refresh ? 1'b0 :
+                         (state_reg == 2'b01) & (act_counter >= 10'd14) ? 1'b1 :  // Valid after tRCD
+                         row_valid_reg;
+    dff rv_ff(.d(next_row_valid), .clk(clk), .q(row_valid_reg), .qn());
+    assign row_valid = row_valid_reg;
+
+    // Activation counter (cycles since last ACT)
+    wire [9:0] act_counter_reg;
+    wire [9:0] next_act_counter = activate ? 10'd0 :
+                                 (act_counter_reg < 10'd1023) ? (act_counter_reg + 10'd1) :
+                                 act_counter_reg;
+    generate for (bit = 0; bit < 10; bit = bit + 1) begin
+        dff ac_ff(.d(next_act_counter[bit]), .clk(clk), .q(act_counter_reg[bit]), .qn());
+    end endgenerate
+    assign act_counter = act_counter_reg;
+
+    // Precharge counter
+    wire [9:0] pre_counter_reg;
+    wire [9:0] next_pre_counter = precharge ? 10'd0 :
+                                 (pre_counter_reg < 10'd1023) ? (pre_counter_reg + 10'd1) :
+                                 pre_counter_reg;
+    generate for (bit = 0; bit < 10; bit = bit + 1) begin
+        dff pc_ff(.d(next_pre_counter[bit]), .clk(clk), .q(pre_counter_reg[bit]), .qn());
+    end endgenerate
+    assign pre_counter = pre_counter_reg;
+
+    // Refresh counter
+    wire [9:0] ref_counter_reg;
+    wire [9:0] next_ref_counter = refresh ? 10'd0 :
+                                 (ref_counter_reg < 10'd1023) ? (ref_counter_reg + 10'd1) :
+                                 ref_counter_reg;
+    generate for (bit = 0; bit < 10; bit = bit + 1) begin
+        dff rc_ff(.d(next_ref_counter[bit]), .clk(clk), .q(ref_counter_reg[bit]), .qn());
+    end endgenerate
+    assign ref_counter = ref_counter_reg;
+endmodule
+
+// Bank state array (16 banks × 2 ranks = 32 total)
+module dram_bank_array(
+    input clk,
+    input rst,
+
+    // Query interface
+    input [4:0] query_bank,   // 5 bits: [4]=rank, [3:0]=bank
+    output [1:0] query_state,
+    output [16:0] query_open_row,
+    output query_row_valid,
+    output [9:0] query_act_counter,
+    output [9:0] query_pre_counter,
+
+    // Command interface
+    input cmd_valid,
+    input [4:0] cmd_bank,
+    input [2:0] cmd_type,     // 000=NOP, 001=ACT, 010=PRE, 011=RD, 100=WR, 101=REF
+    input [16:0] cmd_row,
+
+    // Per-bank state outputs (for scheduler)
+    output [31:0] bank_idle,
+    output [31:0] bank_active,
+    output [31:0] bank_row_valid
+);
+    wire [1:0] states[31:0];
+    wire [16:0] open_rows[31:0];
+    wire [31:0] row_valids;
+    wire [9:0] act_counters[31:0];
+    wire [9:0] pre_counters[31:0];
+    wire [9:0] ref_counters[31:0];
+
+    generate for (b = 0; b < 32; b = b + 1) begin
+        wire bank_activate = cmd_valid & (cmd_bank == b) & (cmd_type == 3'b001);
+        wire bank_precharge = cmd_valid & (cmd_bank == b) & (cmd_type == 3'b010);
+        wire bank_refresh = cmd_valid & (cmd_bank == b) & (cmd_type == 3'b101);
+
+        dram_bank_state bank(
+            .clk(clk),
+            .rst(rst),
+            .state(states[b]),
+            .open_row(open_rows[b]),
+            .row_valid(row_valids[b]),
+            .activate(bank_activate),
+            .act_row(cmd_row),
+            .precharge(bank_precharge),
+            .refresh(bank_refresh),
+            .act_counter(act_counters[b]),
+            .pre_counter(pre_counters[b]),
+            .ref_counter(ref_counters[b])
+        );
+
+        assign bank_idle[b] = (states[b] == 2'b00);
+        assign bank_active[b] = (states[b] == 2'b01);
+        assign bank_row_valid[b] = row_valids[b];
+    end endgenerate
+
+    // Query mux
+    assign query_state = states[query_bank];
+    assign query_open_row = open_rows[query_bank];
+    assign query_row_valid = row_valids[query_bank];
+    assign query_act_counter = act_counters[query_bank];
+    assign query_pre_counter = pre_counters[query_bank];
+endmodule

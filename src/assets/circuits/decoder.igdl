@@ -1,0 +1,87 @@
+// ABOUTME: Address decoders for register file selection.
+// ABOUTME: 5-to-32 decoder for architectural registers, 9-to-384 for physical.
+
+// 2-to-4 decoder (basic building block)
+module decoder_2to4(input [1:0] sel, input en, output [3:0] out);
+    wire sel0n = ~sel[0];
+    wire sel1n = ~sel[1];
+
+    wire out[0] = sel1n & sel0n & en;
+    wire out[1] = sel1n & sel[0] & en;
+    wire out[2] = sel[1] & sel0n & en;
+    wire out[3] = sel[1] & sel[0] & en;
+endmodule
+
+// 3-to-8 decoder
+module decoder_3to8(input [2:0] sel, input en, output [7:0] out);
+    wire [3:0] lower;
+    wire [3:0] upper;
+
+    decoder_2to4 dec_low(
+        .sel(sel[1:0]),
+        .en(en & ~sel[2]),
+        .out(lower)
+    );
+
+    decoder_2to4 dec_high(
+        .sel(sel[1:0]),
+        .en(en & sel[2]),
+        .out(upper)
+    );
+
+    assign out = {upper, lower};
+endmodule
+
+// 5-to-32 decoder for architectural register selection
+// Used for x0-x31, f0-f31, v0-v31 addressing
+module decoder_5to32(input [4:0] sel, input en, output [31:0] out);
+    wire [7:0] group0, group1, group2, group3;
+
+    // 4 groups of 8 outputs
+    decoder_3to8 dec0(
+        .sel(sel[2:0]),
+        .en(en & ~sel[4] & ~sel[3]),
+        .out(group0)
+    );
+
+    decoder_3to8 dec1(
+        .sel(sel[2:0]),
+        .en(en & ~sel[4] & sel[3]),
+        .out(group1)
+    );
+
+    decoder_3to8 dec2(
+        .sel(sel[2:0]),
+        .en(en & sel[4] & ~sel[3]),
+        .out(group2)
+    );
+
+    decoder_3to8 dec3(
+        .sel(sel[2:0]),
+        .en(en & sel[4] & sel[3]),
+        .out(group3)
+    );
+
+    assign out = {group3, group2, group1, group0};
+endmodule
+
+// 9-to-512 decoder for physical register file (supports up to 512 registers)
+// Integer PRF uses 384, this provides headroom
+module decoder_9to512(input [8:0] sel, input en, output [511:0] out);
+    wire [31:0] groups[15:0];
+
+    // 16 groups of 32 outputs
+    generate for (i = 0; i < 16; i = i + 1) begin
+        wire group_en = en & (sel[8:5] == i);
+        decoder_5to32 dec(
+            .sel(sel[4:0]),
+            .en(group_en),
+            .out(groups[i])
+        );
+    end endgenerate
+
+    // Concatenate all groups
+    generate for (i = 0; i < 16; i = i + 1) begin
+        assign out[i*32 + 31 : i*32] = groups[i];
+    end endgenerate
+endmodule

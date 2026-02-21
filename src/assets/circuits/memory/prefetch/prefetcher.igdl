@@ -1,0 +1,263 @@
+// ABOUTME: Hardware prefetcher top-level integration per spec Section 5.5.
+// ABOUTME: Combines stream and stride detection, 32-entry queue, ~50K gates total.
+
+// Prefetch throttle controller (adjusts aggressiveness based on bandwidth)
+module prefetch_throttle(
+    input clk,
+    input rst,
+
+    // Bandwidth indicators
+    input l2_busy,
+    input l3_busy,
+    input dram_busy,
+    input [5:0] queue_occupancy,
+
+    // Accuracy tracking
+    input prefetch_used,        // Prefetched line was actually accessed
+    input prefetch_unused,      // Prefetched line was evicted unused
+
+    // Throttle output
+    output [2:0] aggressiveness,  // 0=disabled, 1-7=increasing aggressiveness
+    output allow_stream,
+    output allow_stride
+);
+    // Accuracy counter (used vs unused)
+    wire [7:0] used_count;
+    wire [7:0] unused_count;
+
+    wire [7:0] next_used = prefetch_used & (used_count < 8'd255) ? (used_count + 8'd1) : used_count;
+    wire [7:0] next_unused = prefetch_unused & (unused_count < 8'd255) ? (unused_count + 8'd1) : unused_count;
+
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        dff used_ff(.d(next_used[bit]), .clk(clk), .q(used_count[bit]), .qn());
+        dff unused_ff(.d(next_unused[bit]), .clk(clk), .q(unused_count[bit]), .qn());
+    end endgenerate
+
+    // Calculate accuracy (simplified: used > unused is good)
+    wire good_accuracy = (used_count > unused_count);
+    wire bad_accuracy = (unused_count > {1'b0, used_count[7:1]});  // Unused > 2× used
+
+    // Aggressiveness state machine
+    wire [2:0] aggr_reg;
+    wire bandwidth_ok = ~l2_busy & ~l3_busy & ~dram_busy;
+    wire queue_ok = (queue_occupancy < 6'd24);
+
+    wire [2:0] next_aggr = (bad_accuracy & (aggr_reg > 3'd1)) ? (aggr_reg - 3'd1) :
+                          (good_accuracy & bandwidth_ok & queue_ok & (aggr_reg < 3'd7)) ? (aggr_reg + 3'd1) :
+                          (~bandwidth_ok & (aggr_reg > 3'd1)) ? (aggr_reg - 3'd1) :
+                          aggr_reg;
+
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff aggr_ff(.d(next_aggr[bit]), .clk(clk), .q(aggr_reg[bit]), .qn());
+    end endgenerate
+
+    assign aggressiveness = aggr_reg;
+    assign allow_stream = (aggr_reg >= 3'd2);
+    assign allow_stride = (aggr_reg >= 3'd3);
+endmodule
+
+// Prefetch filter (filters out bad prefetches)
+module prefetch_filter(
+    input clk,
+    input rst,
+
+    input [63:0] prefetch_addr,
+    input prefetch_valid,
+
+    // Recent demand addresses (to avoid prefetching recently accessed lines)
+    input [63:0] demand_addr,
+    input demand_valid,
+
+    output filter_pass
+);
+    // Simple bloom filter for recent demands (64 bits)
+    wire [63:0] bloom_filter;
+    wire [5:0] hash1 = demand_addr[11:6];
+    wire [5:0] hash2 = demand_addr[17:12] ^ demand_addr[23:18];
+
+    generate for (i = 0; i < 64; i = i + 1) begin
+        wire set_bit = demand_valid & ((hash1 == i) | (hash2 == i));
+        wire clear_bit = 1'b0;  // Could add aging
+        wire next_bit = set_bit | (bloom_filter[i] & ~clear_bit);
+        dff bf_ff(.d(next_bit), .clk(clk), .q(bloom_filter[i]), .qn());
+    end endgenerate
+
+    // Check prefetch address against filter
+    wire [5:0] pf_hash1 = prefetch_addr[11:6];
+    wire [5:0] pf_hash2 = prefetch_addr[17:12] ^ prefetch_addr[23:18];
+    wire in_filter = bloom_filter[pf_hash1] & bloom_filter[pf_hash2];
+
+    assign filter_pass = prefetch_valid & ~in_filter;
+endmodule
+
+// Complete Hardware Prefetcher
+module prefetcher(
+    input clk,
+    input rst,
+
+    // L1D miss interface (training)
+    input l1d_miss_valid,
+    input [63:0] l1d_miss_addr,
+    input [63:0] l1d_miss_pc,
+
+    // L1D demand access (for filter and cancellation)
+    input l1d_demand_valid,
+    input [63:0] l1d_demand_addr,
+
+    // L2 cache interface
+    output l2_prefetch_valid,
+    output [63:0] l2_prefetch_addr,
+    input l2_prefetch_ack,
+    input l2_busy,
+
+    // L3 cache interface (for deeper prefetch)
+    output l3_prefetch_valid,
+    output [63:0] l3_prefetch_addr,
+    input l3_prefetch_ack,
+    input l3_busy,
+
+    // DRAM busy indicator
+    input dram_busy,
+
+    // Prefetch response (data arrived)
+    input prefetch_resp_valid,
+    input [4:0] prefetch_resp_idx,
+
+    // Prefetch usage feedback
+    input prefetch_used,
+    input prefetch_unused,
+
+    // Status
+    output [5:0] queue_occupancy,
+    output queue_full,
+    output prefetch_active
+);
+    // Throttle controller
+    wire [2:0] aggressiveness;
+    wire allow_stream;
+    wire allow_stride;
+
+    prefetch_throttle throttle(
+        .clk(clk),
+        .rst(rst),
+        .l2_busy(l2_busy),
+        .l3_busy(l3_busy),
+        .dram_busy(dram_busy),
+        .queue_occupancy(queue_occupancy),
+        .prefetch_used(prefetch_used),
+        .prefetch_unused(prefetch_unused),
+        .aggressiveness(aggressiveness),
+        .allow_stream(allow_stream),
+        .allow_stride(allow_stride)
+    );
+
+    // Stream detector
+    wire stream_prefetch_valid;
+    wire [63:0] stream_prefetch_addr;
+    wire [3:0] stream_id;
+    wire [15:0] stream_valid;
+    wire [3:0] stream_confidence[15:0];
+
+    stream_detector_array stream_det(
+        .clk(clk),
+        .rst(rst),
+        .train_valid(l1d_miss_valid),
+        .train_addr(l1d_miss_addr),
+        .prefetch_valid(stream_prefetch_valid),
+        .prefetch_addr(stream_prefetch_addr),
+        .prefetch_stream_id(stream_id),
+        .stream_valid(stream_valid),
+        .stream_confidence(stream_confidence)
+    );
+
+    // Stride predictor
+    wire stride_prefetch_valid;
+    wire [63:0] stride_prefetch_addr;
+    wire [63:0] stride_pc;
+
+    stride_table stride_pred(
+        .clk(clk),
+        .rst(rst),
+        .train_valid(l1d_miss_valid),
+        .train_pc(l1d_miss_pc),
+        .train_addr(l1d_miss_addr),
+        .predict_valid(stride_prefetch_valid),
+        .predict_addr(stride_prefetch_addr),
+        .predict_pc(stride_pc)
+    );
+
+    // Prefetch filter
+    wire stream_filter_pass;
+    wire stride_filter_pass;
+
+    prefetch_filter stream_filter(
+        .clk(clk),
+        .rst(rst),
+        .prefetch_addr(stream_prefetch_addr),
+        .prefetch_valid(stream_prefetch_valid & allow_stream),
+        .demand_addr(l1d_demand_addr),
+        .demand_valid(l1d_demand_valid),
+        .filter_pass(stream_filter_pass)
+    );
+
+    prefetch_filter stride_filter(
+        .clk(clk),
+        .rst(rst),
+        .prefetch_addr(stride_prefetch_addr),
+        .prefetch_valid(stride_prefetch_valid & allow_stride),
+        .demand_addr(l1d_demand_addr),
+        .demand_valid(l1d_demand_valid),
+        .filter_pass(stride_filter_pass)
+    );
+
+    // Combine prefetch sources (stream has priority)
+    wire combined_prefetch_valid = stream_filter_pass | stride_filter_pass;
+    wire [63:0] combined_prefetch_addr = stream_filter_pass ? stream_prefetch_addr : stride_prefetch_addr;
+    wire [1:0] combined_source = stream_filter_pass ? 2'b00 : 2'b01;
+    wire [2:0] combined_priority = stream_filter_pass ?
+                                  (stream_confidence[stream_id] >= 4'd12 ? 3'd6 :
+                                   stream_confidence[stream_id] >= 4'd8 ? 3'd4 : 3'd2) :
+                                  3'd3;  // Stride gets medium priority
+
+    // Prefetch queue
+    wire queue_deq_valid;
+    wire [63:0] queue_deq_addr;
+    wire [4:0] queue_deq_idx;
+    wire demand_hit;
+    wire queue_duplicate;
+
+    prefetch_queue pf_queue(
+        .clk(clk),
+        .rst(rst),
+        .enq_valid(combined_prefetch_valid),
+        .enq_addr(combined_prefetch_addr),
+        .enq_source(combined_source),
+        .enq_priority(combined_priority),
+        .enq_accepted(),
+        .duplicate(queue_duplicate),
+        .deq_valid(queue_deq_valid),
+        .deq_addr(queue_deq_addr),
+        .deq_idx(queue_deq_idx),
+        .deq_ack(l2_prefetch_ack | l3_prefetch_ack),
+        .resp_valid(prefetch_resp_valid),
+        .resp_idx(prefetch_resp_idx),
+        .demand_valid(l1d_demand_valid),
+        .demand_addr(l1d_demand_addr),
+        .demand_hit(demand_hit),
+        .occupancy(queue_occupancy),
+        .full(queue_full)
+    );
+
+    // Output to L2 (primary) or L3 (if L2 busy)
+    wire issue_to_l2 = queue_deq_valid & ~l2_busy;
+    wire issue_to_l3 = queue_deq_valid & l2_busy & ~l3_busy;
+
+    assign l2_prefetch_valid = issue_to_l2;
+    assign l2_prefetch_addr = queue_deq_addr;
+
+    assign l3_prefetch_valid = issue_to_l3;
+    assign l3_prefetch_addr = queue_deq_addr;
+
+    // Status
+    assign prefetch_active = (aggressiveness > 3'd0) & (|stream_valid | stride_prefetch_valid);
+endmodule

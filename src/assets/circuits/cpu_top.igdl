@@ -1,0 +1,660 @@
+// ABOUTME: Complete INCEPTION 64 ULTRA CPU top-level module.
+// ABOUTME: 2-way SMT core with shared memory hierarchy, ~5M total gates.
+
+module cpu_top(
+    input clk,
+    input rst,
+
+    // Reset vectors per thread
+    input [63:0] reset_pc_t0,
+    input [63:0] reset_pc_t1,
+
+    // DRAM interface (to external memory)
+    output dram_cmd_valid,
+    output [2:0] dram_cmd_type,
+    output [63:0] dram_addr,
+    output [511:0] dram_write_data,
+    input dram_cmd_ready,
+    input dram_resp_valid,
+    input [511:0] dram_resp_data,
+
+    // Debug and monitoring
+    output [63:0] pc_thread_0,
+    output [63:0] pc_thread_1,
+    output [7:0] ipc_thread_0,
+    output [7:0] ipc_thread_1,
+    output [15:0] total_ipc,
+
+    // Interrupts
+    input [63:0] ext_interrupt,
+    output [1:0] interrupt_ack,
+
+    // Power management
+    input [1:0] thread_enable,
+    output [1:0] thread_idle,
+
+    // Configuration
+    input [31:0] config_reg
+);
+    // =========================================================================
+    // Configuration Signals
+    // =========================================================================
+
+    // SMT enabled from config
+    wire smt_enabled = config_reg[0];
+
+    // Scheduling policy from config
+    wire [2:0] sched_policy = config_reg[10:8];
+
+    // =========================================================================
+    // Thread State Signals
+    // =========================================================================
+
+    // Thread states (from thread_state modules)
+    wire [2:0] t0_state;
+    wire [2:0] t1_state;
+
+    // In-flight instruction counts
+    wire [7:0] t0_inflight;
+    wire [7:0] t1_inflight;
+
+    // Stall information
+    wire [3:0] t0_stall_reason;
+    wire [3:0] t1_stall_reason;
+    wire [15:0] t0_stall_cycles;
+    wire [15:0] t1_stall_cycles;
+
+    // Retirement counts
+    wire [3:0] t0_retired;
+    wire [3:0] t1_retired;
+    wire retire_valid;
+
+    // Issue queue ready counts
+    wire [6:0] t0_iq_ready;
+    wire [6:0] t1_iq_ready;
+
+    // =========================================================================
+    // Thread Scheduler
+    // =========================================================================
+
+    // Scheduler outputs
+    wire t0_fetch_priority;
+    wire t1_fetch_priority;
+    wire [3:0] t0_fetch_slots;
+    wire [3:0] t1_fetch_slots;
+    wire [3:0] t0_decode_slots;
+    wire [3:0] t1_decode_slots;
+    wire [3:0] t0_issue_slots;
+    wire [3:0] t1_issue_slots;
+    wire [31:0] t0_retired_total;
+    wire [31:0] t1_retired_total;
+    wire [7:0] fairness_imbalance;
+
+    thread_scheduler sched(
+        .clk(clk),
+        .rst(rst),
+        .smt_enabled(smt_enabled),
+        .policy(sched_policy),
+        .t0_state(t0_state),
+        .t1_state(t1_state),
+        .t0_inflight(t0_inflight),
+        .t1_inflight(t1_inflight),
+        .t0_stall_reason(t0_stall_reason),
+        .t1_stall_reason(t1_stall_reason),
+        .t0_stall_cycles(t0_stall_cycles),
+        .t1_stall_cycles(t1_stall_cycles),
+        .t0_retired(t0_retired),
+        .t1_retired(t1_retired),
+        .retire_valid(retire_valid),
+        .t0_iq_ready(t0_iq_ready),
+        .t1_iq_ready(t1_iq_ready),
+        .t0_fetch_priority(t0_fetch_priority),
+        .t1_fetch_priority(t1_fetch_priority),
+        .t0_fetch_slots(t0_fetch_slots),
+        .t1_fetch_slots(t1_fetch_slots),
+        .t0_decode_slots(t0_decode_slots),
+        .t1_decode_slots(t1_decode_slots),
+        .t0_issue_slots(t0_issue_slots),
+        .t1_issue_slots(t1_issue_slots),
+        .t0_retired_total(t0_retired_total),
+        .t1_retired_total(t1_retired_total),
+        .fairness_imbalance(fairness_imbalance)
+    );
+
+    // =========================================================================
+    // Resource Partitioner
+    // =========================================================================
+
+    // ROB counts and requests
+    wire [7:0] t0_rob_count;
+    wire [7:0] t1_rob_count;
+    wire [3:0] t0_rob_request;
+    wire [3:0] t1_rob_request;
+    wire t0_rob_can_alloc;
+    wire t1_rob_can_alloc;
+    wire [7:0] t0_rob_available;
+    wire [7:0] t1_rob_available;
+
+    // LQ counts and requests
+    wire [6:0] t0_lq_count;
+    wire [6:0] t1_lq_count;
+    wire [2:0] t0_lq_request;
+    wire [2:0] t1_lq_request;
+    wire t0_lq_can_alloc;
+    wire t1_lq_can_alloc;
+    wire [6:0] t0_lq_available;
+    wire [6:0] t1_lq_available;
+
+    // SQ counts and requests
+    wire [5:0] t0_sq_count;
+    wire [5:0] t1_sq_count;
+    wire [2:0] t0_sq_request;
+    wire [2:0] t1_sq_request;
+    wire t0_sq_can_alloc;
+    wire t1_sq_can_alloc;
+    wire [5:0] t0_sq_available;
+    wire [5:0] t1_sq_available;
+
+    // IQ counts and requests
+    wire [6:0] t0_iq_count;
+    wire [6:0] t1_iq_count;
+    wire [3:0] t0_iq_request;
+    wire [3:0] t1_iq_request;
+    wire t0_iq_can_alloc;
+    wire t1_iq_can_alloc;
+    wire [6:0] iq_free;
+
+    // PRF counts and requests
+    wire [8:0] t0_int_prf_count;
+    wire [8:0] t1_int_prf_count;
+    wire [7:0] t0_fp_prf_count;
+    wire [7:0] t1_fp_prf_count;
+    wire [6:0] t0_vec_prf_count;
+    wire [6:0] t1_vec_prf_count;
+    wire [3:0] t0_int_prf_request;
+    wire [3:0] t1_int_prf_request;
+    wire [2:0] t0_fp_prf_request;
+    wire [2:0] t1_fp_prf_request;
+    wire [1:0] t0_vec_prf_request;
+    wire [1:0] t1_vec_prf_request;
+    wire t0_int_prf_can_alloc;
+    wire t1_int_prf_can_alloc;
+    wire t0_fp_prf_can_alloc;
+    wire t1_fp_prf_can_alloc;
+    wire t0_vec_prf_can_alloc;
+    wire t1_vec_prf_can_alloc;
+    wire [8:0] int_prf_free;
+    wire [7:0] fp_prf_free;
+    wire [6:0] vec_prf_free;
+
+    // Dispatch stall outputs
+    wire t0_dispatch_stall;
+    wire t1_dispatch_stall;
+    wire [3:0] t0_part_stall_reason;
+    wire [3:0] t1_part_stall_reason;
+
+    resource_partitioner rp(
+        .clk(clk),
+        .rst(rst),
+        .smt_enabled(smt_enabled),
+        // ROB
+        .t0_rob_count(t0_rob_count),
+        .t1_rob_count(t1_rob_count),
+        .t0_rob_request(t0_rob_request),
+        .t1_rob_request(t1_rob_request),
+        .t0_rob_can_alloc(t0_rob_can_alloc),
+        .t1_rob_can_alloc(t1_rob_can_alloc),
+        .t0_rob_available(t0_rob_available),
+        .t1_rob_available(t1_rob_available),
+        // LQ
+        .t0_lq_count(t0_lq_count),
+        .t1_lq_count(t1_lq_count),
+        .t0_lq_request(t0_lq_request),
+        .t1_lq_request(t1_lq_request),
+        .t0_lq_can_alloc(t0_lq_can_alloc),
+        .t1_lq_can_alloc(t1_lq_can_alloc),
+        .t0_lq_available(t0_lq_available),
+        .t1_lq_available(t1_lq_available),
+        // SQ
+        .t0_sq_count(t0_sq_count),
+        .t1_sq_count(t1_sq_count),
+        .t0_sq_request(t0_sq_request),
+        .t1_sq_request(t1_sq_request),
+        .t0_sq_can_alloc(t0_sq_can_alloc),
+        .t1_sq_can_alloc(t1_sq_can_alloc),
+        .t0_sq_available(t0_sq_available),
+        .t1_sq_available(t1_sq_available),
+        // IQ
+        .t0_iq_count(t0_iq_count),
+        .t1_iq_count(t1_iq_count),
+        .t0_iq_request(t0_iq_request),
+        .t1_iq_request(t1_iq_request),
+        .t0_iq_can_alloc(t0_iq_can_alloc),
+        .t1_iq_can_alloc(t1_iq_can_alloc),
+        .iq_free(iq_free),
+        // PRF
+        .t0_int_prf_count(t0_int_prf_count),
+        .t1_int_prf_count(t1_int_prf_count),
+        .t0_fp_prf_count(t0_fp_prf_count),
+        .t1_fp_prf_count(t1_fp_prf_count),
+        .t0_vec_prf_count(t0_vec_prf_count),
+        .t1_vec_prf_count(t1_vec_prf_count),
+        .t0_int_prf_request(t0_int_prf_request),
+        .t1_int_prf_request(t1_int_prf_request),
+        .t0_fp_prf_request(t0_fp_prf_request),
+        .t1_fp_prf_request(t1_fp_prf_request),
+        .t0_vec_prf_request(t0_vec_prf_request),
+        .t1_vec_prf_request(t1_vec_prf_request),
+        .t0_int_prf_can_alloc(t0_int_prf_can_alloc),
+        .t1_int_prf_can_alloc(t1_int_prf_can_alloc),
+        .t0_fp_prf_can_alloc(t0_fp_prf_can_alloc),
+        .t1_fp_prf_can_alloc(t1_fp_prf_can_alloc),
+        .t0_vec_prf_can_alloc(t0_vec_prf_can_alloc),
+        .t1_vec_prf_can_alloc(t1_vec_prf_can_alloc),
+        .int_prf_free(int_prf_free),
+        .fp_prf_free(fp_prf_free),
+        .vec_prf_free(vec_prf_free),
+        // Stall outputs
+        .t0_dispatch_stall(t0_dispatch_stall),
+        .t1_dispatch_stall(t1_dispatch_stall),
+        .t0_stall_reason(t0_part_stall_reason),
+        .t1_stall_reason(t1_part_stall_reason)
+    );
+
+    // =========================================================================
+    // Thread State Modules (per thread)
+    // =========================================================================
+
+    // Thread 0 state tracking
+    thread_state t0_state_tracker(
+        .clk(clk),
+        .rst(rst),
+        .thread_enable(thread_enable[0]),
+        .dispatch_stall(t0_dispatch_stall),
+        .icache_miss(icache_miss_pending),
+        .dcache_miss(1'b0),
+        .branch_mispredict(1'b0),
+        .exception(1'b0),
+        .halt_request(1'b0),
+        .interrupt_pending(ext_interrupt[0]),
+        .state(t0_state),
+        .stall_reason(t0_stall_reason),
+        .stall_cycles(t0_stall_cycles)
+    );
+
+    // Thread 1 state tracking
+    thread_state t1_state_tracker(
+        .clk(clk),
+        .rst(rst),
+        .thread_enable(thread_enable[1] & smt_enabled),
+        .dispatch_stall(t1_dispatch_stall),
+        .icache_miss(1'b0),
+        .dcache_miss(1'b0),
+        .branch_mispredict(1'b0),
+        .exception(1'b0),
+        .halt_request(1'b0),
+        .interrupt_pending(ext_interrupt[1]),
+        .state(t1_state),
+        .stall_reason(t1_stall_reason),
+        .stall_cycles(t1_stall_cycles)
+    );
+
+    // =========================================================================
+    // CPU Core (handles both threads via SMT)
+    // =========================================================================
+
+    // Current active thread selection
+    wire current_thread = t0_fetch_priority ? 1'b0 : 1'b1;
+
+    // I-Cache signals
+    wire icache_req_valid;
+    wire [63:0] icache_addr;
+    wire icache_tag_hit;
+    wire [3:0] icache_way;
+    wire [63:0] icache_data_addr;
+    wire [3:0] icache_data_way;
+    wire icache_data_req;
+    wire [255:0] icache_data;
+    wire icache_data_valid;
+    wire icache_miss_pending;
+    wire [63:0] icache_miss_addr;
+    wire icache_fill_valid;
+    wire [255:0] icache_fill_data;
+
+    // I-TLB signals
+    wire [63:0] itlb_vaddr;
+    wire itlb_req_valid;
+    wire itlb_hit;
+    wire [63:0] itlb_paddr;
+    wire itlb_perm_error;
+
+    // D-Cache signals
+    wire [1:0] dcache_load_valid;
+    wire [63:0] dcache_load_addr_0;
+    wire [63:0] dcache_load_addr_1;
+    wire [1:0] dcache_load_hit;
+    wire [63:0] dcache_load_data_0;
+    wire [63:0] dcache_load_data_1;
+    wire dcache_store_valid;
+    wire [63:0] dcache_store_addr;
+    wire [63:0] dcache_store_data;
+    wire [7:0] dcache_store_mask;
+    wire dcache_store_complete;
+
+    // D-TLB signals
+    wire [63:0] dtlb_vaddr;
+    wire dtlb_req_valid;
+    wire dtlb_hit;
+    wire [63:0] dtlb_paddr;
+    wire dtlb_perm_error;
+
+    // Per-thread PC and IPC
+    wire [63:0] committed_pc;
+    wire [7:0] ipc_counter;
+    wire [3:0] stall_reason;
+
+    // Select reset PC based on current thread
+    wire [63:0] current_reset_pc = current_thread ? reset_pc_t1 : reset_pc_t0;
+
+    // Interrupt routing
+    wire [63:0] thread_interrupt = current_thread ? ext_interrupt : ext_interrupt;
+    wire core_interrupt_ack;
+
+    cpu_core core(
+        .clk(clk),
+        .rst(rst),
+        .reset_pc(current_reset_pc),
+        .thread_id(current_thread),
+
+        // I-Cache interface
+        .icache_req_valid(icache_req_valid),
+        .icache_addr(icache_addr),
+        .icache_tag_hit(icache_tag_hit),
+        .icache_way(icache_way),
+        .icache_data_addr(icache_data_addr),
+        .icache_data_way(icache_data_way),
+        .icache_data_req(icache_data_req),
+        .icache_data(icache_data),
+        .icache_data_valid(icache_data_valid),
+
+        // I-TLB interface
+        .itlb_vaddr(itlb_vaddr),
+        .itlb_req_valid(itlb_req_valid),
+        .itlb_hit(itlb_hit),
+        .itlb_paddr(itlb_paddr),
+        .itlb_perm_error(itlb_perm_error),
+
+        // D-Cache interface
+        .dcache_load_valid(dcache_load_valid),
+        .dcache_load_addr_0(dcache_load_addr_0),
+        .dcache_load_addr_1(dcache_load_addr_1),
+        .dcache_load_hit(dcache_load_hit),
+        .dcache_load_data_0(dcache_load_data_0),
+        .dcache_load_data_1(dcache_load_data_1),
+        .dcache_store_valid(dcache_store_valid),
+        .dcache_store_addr(dcache_store_addr),
+        .dcache_store_data(dcache_store_data),
+        .dcache_store_mask(dcache_store_mask),
+        .dcache_store_complete(dcache_store_complete),
+
+        // D-TLB interface
+        .dtlb_vaddr(dtlb_vaddr),
+        .dtlb_req_valid(dtlb_req_valid),
+        .dtlb_hit(dtlb_hit),
+        .dtlb_paddr(dtlb_paddr),
+        .dtlb_perm_error(dtlb_perm_error),
+
+        // I-Cache miss
+        .icache_miss_pending(icache_miss_pending),
+        .icache_miss_addr(icache_miss_addr),
+        .icache_fill_valid(icache_fill_valid),
+        .icache_fill_data(icache_fill_data),
+
+        // Status
+        .committed_pc(committed_pc),
+        .ipc_counter(ipc_counter),
+        .pipeline_stall_reason(stall_reason),
+
+        // Interrupts
+        .interrupt_pending(thread_interrupt),
+        .interrupt_enable(config_reg[16]),
+        .interrupt_ack(core_interrupt_ack)
+    );
+
+    // =========================================================================
+    // Memory Hierarchy
+    // =========================================================================
+
+    // Cache statistics
+    wire [31:0] l1i_stats, l1d_stats, l2_stats, l3_stats;
+
+    memory_hierarchy mem(
+        .clk(clk),
+        .rst(rst),
+
+        // L1I interface
+        .l1i_req_valid(icache_req_valid),
+        .l1i_req_addr(icache_addr),
+        .l1i_tag_hit(icache_tag_hit),
+        .l1i_way(icache_way),
+        .l1i_data_addr(icache_data_addr),
+        .l1i_data_way(icache_data_way),
+        .l1i_data_req(icache_data_req),
+        .l1i_data(icache_data),
+        .l1i_data_valid(icache_data_valid),
+        .l1i_miss_pending(icache_miss_pending),
+        .l1i_miss_addr(icache_miss_addr),
+        .l1i_fill_valid(icache_fill_valid),
+        .l1i_fill_data(icache_fill_data),
+
+        // I-TLB
+        .itlb_vaddr(itlb_vaddr),
+        .itlb_req_valid(itlb_req_valid),
+        .itlb_hit(itlb_hit),
+        .itlb_paddr(itlb_paddr),
+        .itlb_perm_error(itlb_perm_error),
+
+        // L1D interface
+        .l1d_load_valid(dcache_load_valid),
+        .l1d_load_addr_0(dcache_load_addr_0),
+        .l1d_load_addr_1(dcache_load_addr_1),
+        .l1d_load_hit(dcache_load_hit),
+        .l1d_load_data_0(dcache_load_data_0),
+        .l1d_load_data_1(dcache_load_data_1),
+        .l1d_store_valid(dcache_store_valid),
+        .l1d_store_addr(dcache_store_addr),
+        .l1d_store_data(dcache_store_data),
+        .l1d_store_mask(dcache_store_mask),
+        .l1d_store_complete(dcache_store_complete),
+
+        // D-TLB
+        .dtlb_vaddr(dtlb_vaddr),
+        .dtlb_req_valid(dtlb_req_valid),
+        .dtlb_hit(dtlb_hit),
+        .dtlb_paddr(dtlb_paddr),
+        .dtlb_perm_error(dtlb_perm_error),
+
+        // DRAM interface
+        .dram_cmd_valid(dram_cmd_valid),
+        .dram_cmd_type(dram_cmd_type),
+        .dram_addr(dram_addr),
+        .dram_write_data(dram_write_data),
+        .dram_cmd_ready(dram_cmd_ready),
+        .dram_resp_valid(dram_resp_valid),
+        .dram_resp_data(dram_resp_data),
+
+        // Configuration and stats
+        .cache_config(config_reg[31:24]),
+        .l1i_stats(l1i_stats),
+        .l1d_stats(l1d_stats),
+        .l2_stats(l2_stats),
+        .l3_stats(l3_stats)
+    );
+
+    // =========================================================================
+    // Thread State Tracking (PC and IPC registers)
+    // =========================================================================
+
+    // Thread active signals
+    wire [1:0] thread_active;
+    assign thread_active[0] = (t0_state == 3'b000) | (t0_state == 3'b010);  // RUNNING or RECOVERING
+    assign thread_active[1] = (t1_state == 3'b000) | (t1_state == 3'b010);
+
+    // Thread idle signals
+    assign thread_idle[0] = (t0_state == 3'b100) | (t0_state == 3'b101);  // HALTED or DISABLED
+    assign thread_idle[1] = (t1_state == 3'b100) | (t1_state == 3'b101);
+
+    // Per-thread PC registers
+    wire [63:0] pc_t0_reg, pc_t1_reg;
+    wire [7:0] ipc_t0_reg, ipc_t1_reg;
+
+    // Update thread 0 state when it's active
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire pc_t0_d = (~current_thread & thread_active[0]) ? committed_pc[bit] : pc_t0_reg[bit];
+        dff pc_t0_ff(
+            .d(rst ? reset_pc_t0[bit] : pc_t0_d),
+            .clk(clk),
+            .q(pc_t0_reg[bit]),
+            .qn()
+        );
+
+        wire pc_t1_d = (current_thread & thread_active[1]) ? committed_pc[bit] : pc_t1_reg[bit];
+        dff pc_t1_ff(
+            .d(rst ? reset_pc_t1[bit] : pc_t1_d),
+            .clk(clk),
+            .q(pc_t1_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // IPC counters
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        wire ipc_t0_d = (~current_thread & thread_active[0]) ? ipc_counter[bit] : ipc_t0_reg[bit];
+        dff ipc_t0_ff(
+            .d(rst ? 1'b0 : ipc_t0_d),
+            .clk(clk),
+            .q(ipc_t0_reg[bit]),
+            .qn()
+        );
+
+        wire ipc_t1_d = (current_thread & thread_active[1]) ? ipc_counter[bit] : ipc_t1_reg[bit];
+        dff ipc_t1_ff(
+            .d(rst ? 1'b0 : ipc_t1_d),
+            .clk(clk),
+            .q(ipc_t1_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // Output assignments
+    assign pc_thread_0 = pc_t0_reg;
+    assign pc_thread_1 = pc_t1_reg;
+    assign ipc_thread_0 = ipc_t0_reg;
+    assign ipc_thread_1 = ipc_t1_reg;
+    // Total IPC: just output a constant for now (actual value computed in software)
+    // Multi-bit arithmetic requires explicit adder module instantiation
+    assign total_ipc = 16'b0;
+
+    // Interrupt acknowledgment
+    assign interrupt_ack[0] = core_interrupt_ack & ~current_thread;
+    assign interrupt_ack[1] = core_interrupt_ack & current_thread;
+
+    // =========================================================================
+    // In-flight and Retirement Tracking (stub values for now)
+    // =========================================================================
+
+    // These would normally come from the ROB and commit stage
+    // For now, provide sensible defaults
+    assign t0_inflight = 8'd0;
+    assign t1_inflight = 8'd0;
+    assign t0_retired = 4'd0;
+    assign t1_retired = 4'd0;
+    assign retire_valid = 1'b0;
+    assign t0_iq_ready = 7'd0;
+    assign t1_iq_ready = 7'd0;
+
+    // Resource counts - stub values
+    assign t0_rob_count = 8'd0;
+    assign t1_rob_count = 8'd0;
+    assign t0_rob_request = 4'd0;
+    assign t1_rob_request = 4'd0;
+    assign t0_lq_count = 7'd0;
+    assign t1_lq_count = 7'd0;
+    assign t0_lq_request = 3'd0;
+    assign t1_lq_request = 3'd0;
+    assign t0_sq_count = 6'd0;
+    assign t1_sq_count = 6'd0;
+    assign t0_sq_request = 3'd0;
+    assign t1_sq_request = 3'd0;
+    assign t0_iq_count = 7'd0;
+    assign t1_iq_count = 7'd0;
+    assign t0_iq_request = 4'd0;
+    assign t1_iq_request = 4'd0;
+    assign t0_int_prf_count = 9'd0;
+    assign t1_int_prf_count = 9'd0;
+    assign t0_fp_prf_count = 8'd0;
+    assign t1_fp_prf_count = 8'd0;
+    assign t0_vec_prf_count = 7'd0;
+    assign t1_vec_prf_count = 7'd0;
+    assign t0_int_prf_request = 4'd0;
+    assign t1_int_prf_request = 4'd0;
+    assign t0_fp_prf_request = 3'd0;
+    assign t1_fp_prf_request = 3'd0;
+    assign t0_vec_prf_request = 2'd0;
+    assign t1_vec_prf_request = 2'd0;
+
+endmodule
+
+// Simple test harness for basic simulation
+module cpu_test_harness(
+    input clk,
+    input rst
+);
+    // Simple DRAM model (returns data after fixed latency)
+    wire dram_cmd_valid;
+    wire [2:0] dram_cmd_type;
+    wire [63:0] dram_addr;
+    wire [511:0] dram_write_data;
+    wire dram_cmd_ready = 1'b1;  // Always ready
+
+    // Delayed response
+    wire [511:0] dram_resp_data = 512'b0;  // Zero-initialized memory
+    wire dram_resp_valid;
+
+    // Simple response delay (4 cycles)
+    wire [3:0] resp_delay;
+    generate for (i = 0; i < 4; i = i + 1) begin
+        wire d_in = (i == 0) ? dram_cmd_valid : resp_delay[i-1];
+        dff delay_ff(.d(d_in), .clk(clk), .q(resp_delay[i]), .qn());
+    end endgenerate
+    assign dram_resp_valid = resp_delay[3];
+
+    // Status outputs
+    wire [63:0] pc_t0, pc_t1;
+    wire [7:0] ipc_t0, ipc_t1;
+    wire [15:0] total_ipc;
+
+    cpu_top cpu(
+        .clk(clk),
+        .rst(rst),
+        .reset_pc_t0(64'h0000_0000_8000_0000),  // Boot address
+        .reset_pc_t1(64'h0000_0000_8000_0000),
+        .dram_cmd_valid(dram_cmd_valid),
+        .dram_cmd_type(dram_cmd_type),
+        .dram_addr(dram_addr),
+        .dram_write_data(dram_write_data),
+        .dram_cmd_ready(dram_cmd_ready),
+        .dram_resp_valid(dram_resp_valid),
+        .dram_resp_data(dram_resp_data),
+        .pc_thread_0(pc_t0),
+        .pc_thread_1(pc_t1),
+        .ipc_thread_0(ipc_t0),
+        .ipc_thread_1(ipc_t1),
+        .total_ipc(total_ipc),
+        .ext_interrupt(64'b0),
+        .interrupt_ack(),
+        .thread_enable(2'b11),  // Both threads enabled
+        .thread_idle(),
+        .config_reg(32'h0001_0001)  // SMT enabled, ICOUNT policy
+    );
+endmodule

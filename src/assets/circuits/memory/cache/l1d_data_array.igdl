@@ -1,0 +1,272 @@
+// ABOUTME: L1 Data Cache data array per spec Section 5.2.
+// ABOUTME: 128 sets × 8 ways × 64 bytes, 2 read ports + 1 write port, ~150K gates.
+
+// Single 64-byte cache line with byte-enable writes
+module l1d_data_line(
+    input clk,
+    input rst,
+
+    // Read interface (full line)
+    output [511:0] data_out,
+
+    // Write interface (byte granular)
+    input write_en,
+    input [63:0] byte_enable,  // One bit per byte
+    input [511:0] data_in
+);
+    // 512 bits of storage
+    wire [511:0] data_reg;
+
+    generate for (byte_idx = 0; byte_idx < 64; byte_idx = byte_idx + 1) begin
+        generate for (bit = 0; bit < 8; bit = bit + 1) begin
+            wire idx = byte_idx * 8 + bit;
+            wire d = (write_en & byte_enable[byte_idx]) ? data_in[idx] : data_reg[idx];
+            dff data_ff(.d(d), .clk(clk), .q(data_reg[idx]), .qn());
+        end endgenerate
+    end endgenerate
+
+    assign data_out = data_reg;
+endmodule
+
+// Single set with 8 ways and 2R/1W ports
+module l1d_data_set(
+    input clk,
+    input rst,
+
+    // Read port 0
+    input [2:0] read_way_0,
+    output [511:0] data_out_0,
+
+    // Read port 1
+    input [2:0] read_way_1,
+    output [511:0] data_out_1,
+
+    // Write port
+    input write_en,
+    input [2:0] write_way,
+    input [63:0] byte_enable,
+    input [511:0] data_in
+);
+    // 8 ways
+    wire [511:0] way_data[7:0];
+
+    generate for (w = 0; w < 8; w = w + 1) begin
+        wire way_write = write_en & (write_way == w);
+
+        l1d_data_line line(
+            .clk(clk),
+            .rst(rst),
+            .data_out(way_data[w]),
+            .write_en(way_write),
+            .byte_enable(byte_enable),
+            .data_in(data_in)
+        );
+    end endgenerate
+
+    // Output muxes for both read ports
+    assign data_out_0 = (read_way_0 == 3'd0) ? way_data[0] :
+                       (read_way_0 == 3'd1) ? way_data[1] :
+                       (read_way_0 == 3'd2) ? way_data[2] :
+                       (read_way_0 == 3'd3) ? way_data[3] :
+                       (read_way_0 == 3'd4) ? way_data[4] :
+                       (read_way_0 == 3'd5) ? way_data[5] :
+                       (read_way_0 == 3'd6) ? way_data[6] :
+                       way_data[7];
+
+    assign data_out_1 = (read_way_1 == 3'd0) ? way_data[0] :
+                       (read_way_1 == 3'd1) ? way_data[1] :
+                       (read_way_1 == 3'd2) ? way_data[2] :
+                       (read_way_1 == 3'd3) ? way_data[3] :
+                       (read_way_1 == 3'd4) ? way_data[4] :
+                       (read_way_1 == 3'd5) ? way_data[5] :
+                       (read_way_1 == 3'd6) ? way_data[6] :
+                       way_data[7];
+endmodule
+
+// Data extractor - extracts variable-sized data from cache line
+module l1d_data_extractor(
+    input [511:0] line_data,
+    input [5:0] offset,        // Byte offset within line
+    input [2:0] size,          // 000=byte, 001=half, 010=word, 011=double
+    input is_unsigned,
+    output [63:0] extracted_data
+);
+    // Shift line data to align requested bytes at LSB
+    wire [63:0] shifted;
+
+    // Mux based on offset (simplified - assumes natural alignment)
+    wire [5:0] byte_off = offset;
+
+    // Extract 8 bytes starting at offset
+    assign shifted = (byte_off[5:3] == 3'd0) ? line_data[63:0] :
+                    (byte_off[5:3] == 3'd1) ? line_data[127:64] :
+                    (byte_off[5:3] == 3'd2) ? line_data[191:128] :
+                    (byte_off[5:3] == 3'd3) ? line_data[255:192] :
+                    (byte_off[5:3] == 3'd4) ? line_data[319:256] :
+                    (byte_off[5:3] == 3'd5) ? line_data[383:320] :
+                    (byte_off[5:3] == 3'd6) ? line_data[447:384] :
+                    line_data[511:448];
+
+    // Further shift within the 8-byte chunk
+    wire [63:0] fine_shifted = shifted >> {byte_off[2:0], 3'b0};
+
+    // Size-based extraction with sign extension
+    wire [7:0] byte_val = fine_shifted[7:0];
+    wire [15:0] half_val = fine_shifted[15:0];
+    wire [31:0] word_val = fine_shifted[31:0];
+    wire [63:0] dword_val = fine_shifted;
+
+    // Sign extension
+    wire [63:0] byte_sext = {{56{~is_unsigned & byte_val[7]}}, byte_val};
+    wire [63:0] half_sext = {{48{~is_unsigned & half_val[15]}}, half_val};
+    wire [63:0] word_sext = {{32{~is_unsigned & word_val[31]}}, word_val};
+
+    assign extracted_data = (size == 3'b000) ? byte_sext :
+                           (size == 3'b001) ? half_sext :
+                           (size == 3'b010) ? word_sext :
+                           dword_val;
+endmodule
+
+// Store data inserter - merges store data into cache line
+module l1d_store_inserter(
+    input [63:0] store_data,
+    input [5:0] offset,
+    input [2:0] size,
+    output [511:0] merged_data,
+    output [63:0] byte_enable
+);
+    // Generate byte enable based on size and offset
+    wire [7:0] size_mask = (size == 3'b000) ? 8'b00000001 :  // byte
+                          (size == 3'b001) ? 8'b00000011 :   // half
+                          (size == 3'b010) ? 8'b00001111 :   // word
+                          8'b11111111;                        // double
+
+    // Shift mask to correct position
+    assign byte_enable = {56'b0, size_mask} << offset;
+
+    // Replicate data across line (let byte_enable select)
+    wire [63:0] data_chunk = store_data;
+    assign merged_data = {8{data_chunk}};
+endmodule
+
+// Complete L1D data array
+module l1d_data_array(
+    input clk,
+    input rst,
+
+    // Read port 0 (load 0)
+    input read_valid_0,
+    input [6:0] read_set_0,
+    input [2:0] read_way_0,
+    input [5:0] read_offset_0,
+    input [2:0] read_size_0,
+    input read_unsigned_0,
+    output reg [63:0] read_data_0,
+    output reg read_data_valid_0,
+
+    // Read port 1 (load 1)
+    input read_valid_1,
+    input [6:0] read_set_1,
+    input [2:0] read_way_1,
+    input [5:0] read_offset_1,
+    input [2:0] read_size_1,
+    input read_unsigned_1,
+    output reg [63:0] read_data_1,
+    output reg read_data_valid_1,
+
+    // Store port (byte granular)
+    input store_valid,
+    input [6:0] store_set,
+    input [2:0] store_way,
+    input [5:0] store_offset,
+    input [2:0] store_size,
+    input [63:0] store_data,
+
+    // Fill port (full line)
+    input fill_valid,
+    input [6:0] fill_set,
+    input [2:0] fill_way,
+    input [511:0] fill_data,
+
+    // Eviction read (for writebacks)
+    input evict_read_valid,
+    input [6:0] evict_set,
+    input [2:0] evict_way,
+    output [511:0] evict_data
+);
+    // Store data insertion
+    wire [511:0] store_merged_data;
+    wire [63:0] store_byte_enable;
+
+    l1d_store_inserter store_ins(
+        .store_data(store_data),
+        .offset(store_offset),
+        .size(store_size),
+        .merged_data(store_merged_data),
+        .byte_enable(store_byte_enable)
+    );
+
+    // Per-set storage
+    wire [511:0] set_data_0[127:0];
+    wire [511:0] set_data_1[127:0];
+
+    generate for (s = 0; s < 128; s = s + 1) begin
+        wire set_store = store_valid & (store_set == s);
+        wire set_fill = fill_valid & (fill_set == s);
+
+        // Write: fill has priority over store
+        wire do_write = set_fill | set_store;
+        wire [2:0] write_way = set_fill ? fill_way : store_way;
+        wire [63:0] write_be = set_fill ? 64'hFFFFFFFFFFFFFFFF : store_byte_enable;
+        wire [511:0] write_data = set_fill ? fill_data : store_merged_data;
+
+        l1d_data_set data_set(
+            .clk(clk),
+            .rst(rst),
+            .read_way_0(read_way_0),
+            .data_out_0(set_data_0[s]),
+            .read_way_1(read_way_1),
+            .data_out_1(set_data_1[s]),
+            .write_en(do_write),
+            .write_way(write_way),
+            .byte_enable(write_be),
+            .data_in(write_data)
+        );
+    end endgenerate
+
+    // Mux results for read ports
+    wire [511:0] mux_line_0 = set_data_0[read_set_0];
+    wire [511:0] mux_line_1 = set_data_1[read_set_1];
+
+    // Extract data based on size and offset
+    wire [63:0] extracted_0;
+    wire [63:0] extracted_1;
+
+    l1d_data_extractor extract_0(
+        .line_data(mux_line_0),
+        .offset(read_offset_0),
+        .size(read_size_0),
+        .is_unsigned(read_unsigned_0),
+        .extracted_data(extracted_0)
+    );
+
+    l1d_data_extractor extract_1(
+        .line_data(mux_line_1),
+        .offset(read_offset_1),
+        .size(read_size_1),
+        .is_unsigned(read_unsigned_1),
+        .extracted_data(extracted_1)
+    );
+
+    // Pipeline registers for output
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        dff rd0_ff(.d(extracted_0[bit]), .clk(clk), .q(read_data_0[bit]), .qn());
+        dff rd1_ff(.d(extracted_1[bit]), .clk(clk), .q(read_data_1[bit]), .qn());
+    end endgenerate
+
+    dff rv0_ff(.d(read_valid_0), .clk(clk), .q(read_data_valid_0), .qn());
+    dff rv1_ff(.d(read_valid_1), .clk(clk), .q(read_data_valid_1), .qn());
+
+    // Eviction data (mux for selected set/way)
+    assign evict_data = set_data_0[evict_set];  // Uses port 0 mux
+endmodule

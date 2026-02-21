@@ -1,0 +1,149 @@
+// ABOUTME: TAGE base predictor (bimodal table) per spec Section 4.3.
+// ABOUTME: 8K × 2-bit saturating counters, ~16K gates.
+
+// 2-bit saturating counter
+module sat_counter_2bit(
+    input clk,
+    input rst,
+    input inc,           // Increment counter (branch taken)
+    input dec,           // Decrement counter (branch not taken)
+    output [1:0] count,
+    output prediction    // Predict taken if count >= 2
+);
+    // Current state
+    wire [1:0] state;
+
+    // Next state logic
+    wire [1:0] next_state;
+
+    // Saturating increment
+    wire [1:0] inc_state = (state == 2'b11) ? 2'b11 : state + 1;
+
+    // Saturating decrement
+    wire [1:0] dec_state = (state == 2'b00) ? 2'b00 : state - 1;
+
+    // Select next state
+    wire [1:0] new_state =
+        inc ? inc_state :
+        dec ? dec_state :
+        state;
+
+    // Storage
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        dff storage(
+            .d(new_state[bit]),
+            .clk(clk),
+            .q(state[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    assign count = state;
+    // Predict taken if MSB is 1 (state >= 2)
+    assign prediction = state[1];
+endmodule
+
+// Bimodal table entry
+module bimodal_entry(
+    input clk,
+    input rst,
+    input update_en,
+    input actual_taken,
+    output prediction
+);
+    wire inc = update_en & actual_taken;
+    wire dec = update_en & ~actual_taken;
+    wire [1:0] cnt;
+
+    sat_counter_2bit counter(
+        .clk(clk),
+        .rst(rst),
+        .inc(inc),
+        .dec(dec),
+        .count(cnt),
+        .prediction(prediction)
+    );
+endmodule
+
+// TAGE base predictor: 8K-entry bimodal table
+// Index by PC[12:0] (lower 13 bits)
+module tage_base_predictor(
+    input clk,
+    input rst,
+
+    // Prediction interface
+    input [63:0] pc,
+    output prediction,
+    output [12:0] index_out,      // For update
+
+    // Update interface
+    input update_en,
+    input [12:0] update_index,
+    input update_taken
+);
+    parameter TABLE_SIZE = 8192;  // 8K entries
+    parameter INDEX_BITS = 13;
+
+    // Index calculation: use lower bits of PC
+    wire [12:0] pred_index = pc[14:2];  // Skip 2 LSBs (instruction alignment)
+
+    // Storage array: 8K × 2-bit counters
+    wire predictions[8191:0];
+    wire [1:0] counters[8191:0];
+
+    // Decoder for prediction access
+    wire [8191:0] pred_sel;
+    decoder_13to8192 pred_decoder(
+        .sel(pred_index),
+        .en(1'b1),
+        .out(pred_sel)
+    );
+
+    // Decoder for update access
+    wire [8191:0] update_sel;
+    decoder_13to8192 update_decoder(
+        .sel(update_index),
+        .en(update_en),
+        .out(update_sel)
+    );
+
+    // Instantiate counters
+    generate for (i = 0; i < TABLE_SIZE; i = i + 1) begin
+        bimodal_entry entry(
+            .clk(clk),
+            .rst(rst),
+            .update_en(update_sel[i]),
+            .actual_taken(update_taken),
+            .prediction(predictions[i])
+        );
+    end endgenerate
+
+    // Read prediction via OR reduction
+    wire [8191:0] selected_preds;
+    generate for (i = 0; i < TABLE_SIZE; i = i + 1) begin
+        assign selected_preds[i] = predictions[i] & pred_sel[i];
+    end endgenerate
+
+    assign prediction = |selected_preds;
+    assign index_out = pred_index;
+endmodule
+
+// 13-to-8192 decoder for bimodal table
+module decoder_13to8192(input [12:0] sel, input en, output [8191:0] out);
+    wire [511:0] groups[15:0];
+
+    // 16 groups of 512 outputs
+    generate for (i = 0; i < 16; i = i + 1) begin
+        wire group_en = en & (sel[12:9] == i);
+        decoder_9to512 dec(
+            .sel(sel[8:0]),
+            .en(group_en),
+            .out(groups[i])
+        );
+    end endgenerate
+
+    // Concatenate all groups
+    generate for (i = 0; i < 16; i = i + 1) begin
+        assign out[i*512 + 511 : i*512] = groups[i];
+    end endgenerate
+endmodule

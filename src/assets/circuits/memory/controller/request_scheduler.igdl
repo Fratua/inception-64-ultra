@@ -1,0 +1,264 @@
+// ABOUTME: DRAM request scheduler per spec Section 5.4.
+// ABOUTME: FR-FCFS (First Ready - First Come First Serve) scheduling, ~15K gates.
+
+// Request queue entry
+module dram_request_entry(
+    input clk,
+    input rst,
+
+    output valid,
+    output [63:0] addr,
+    output [511:0] data,
+    output is_write,
+    output [5:0] mshr_idx,
+    output [9:0] age,           // Age counter for FCFS ordering
+
+    // Address decomposition (for DDR4)
+    output [4:0] bank,          // [4]=rank, [3:0]=bank
+    output [16:0] row,          // Row address
+    output [9:0] col,           // Column address
+
+    input allocate,
+    input [63:0] alloc_addr,
+    input [511:0] alloc_data,
+    input alloc_is_write,
+    input [5:0] alloc_mshr,
+
+    input deallocate
+);
+    wire valid_reg;
+    wire next_valid = deallocate ? 1'b0 : (allocate | valid_reg);
+    dff v_ff(.d(next_valid), .clk(clk), .q(valid_reg), .qn());
+    assign valid = valid_reg;
+
+    wire [63:0] addr_reg;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d = allocate ? alloc_addr[bit] : addr_reg[bit];
+        dff a_ff(.d(d), .clk(clk), .q(addr_reg[bit]), .qn());
+    end endgenerate
+    assign addr = addr_reg;
+
+    wire [511:0] data_reg;
+    generate for (bit = 0; bit < 512; bit = bit + 1) begin
+        wire d = allocate ? alloc_data[bit] : data_reg[bit];
+        dff d_ff(.d(d), .clk(clk), .q(data_reg[bit]), .qn());
+    end endgenerate
+    assign data = data_reg;
+
+    wire is_write_reg;
+    wire next_is_write = allocate ? alloc_is_write : is_write_reg;
+    dff w_ff(.d(next_is_write), .clk(clk), .q(is_write_reg), .qn());
+    assign is_write = is_write_reg;
+
+    wire [5:0] mshr_idx_reg;
+    generate for (bit = 0; bit < 6; bit = bit + 1) begin
+        wire d = allocate ? alloc_mshr[bit] : mshr_idx_reg[bit];
+        dff m_ff(.d(d), .clk(clk), .q(mshr_idx_reg[bit]), .qn());
+    end endgenerate
+    assign mshr_idx = mshr_idx_reg;
+
+    // Age counter (increments each cycle while valid)
+    wire [9:0] age_reg;
+    wire [9:0] next_age = allocate ? 10'd0 :
+                         (valid_reg & (age_reg < 10'd1023)) ? (age_reg + 10'd1) :
+                         age_reg;
+    generate for (bit = 0; bit < 10; bit = bit + 1) begin
+        dff age_ff(.d(next_age[bit]), .clk(clk), .q(age_reg[bit]), .qn());
+    end endgenerate
+    assign age = age_reg;
+
+    // Address decomposition for DDR4:
+    // Assuming 64-byte cache line aligned addresses
+    // [63:33] unused, [32:18] row (15+2=17 bits), [17:13] bank (5 bits), [12:6] column (7 bits), [5:0] byte offset
+    // Simplified: [32:16] row, [15:11] bank, [10:6] col
+    assign row = addr_reg[32:16];
+    assign bank = addr_reg[15:11];
+    assign col = {addr_reg[10:6], 5'b0};  // Pad to 10 bits
+endmodule
+
+// FR-FCFS scheduler
+module dram_frfcfs_scheduler(
+    input clk,
+    input rst,
+
+    // Request entries (16-entry queue)
+    input [15:0] req_valid,
+    input [63:0] req_addr[15:0],
+    input [511:0] req_data[15:0],
+    input [15:0] req_is_write,
+    input [5:0] req_mshr[15:0],
+    input [9:0] req_age[15:0],
+    input [4:0] req_bank[15:0],
+    input [16:0] req_row[15:0],
+
+    // Bank state
+    input [31:0] bank_idle,
+    input [31:0] bank_active,
+    input [31:0] bank_row_valid,
+    input [16:0] bank_open_row[31:0],
+
+    // Timing constraints
+    input faw_violation,
+    input [9:0] cycles_since_write,
+
+    // Selected request
+    output sel_valid,
+    output [3:0] sel_idx,
+    output [2:0] sel_cmd,     // Command needed: 001=ACT, 010=PRE, 011=RD, 100=WR
+    output [4:0] sel_bank,
+    output [16:0] sel_row,
+    output [9:0] sel_col,
+    output sel_is_write,
+    output [5:0] sel_mshr
+);
+    // Classify each request
+    wire [15:0] is_row_hit;
+    wire [15:0] is_row_conflict;
+    wire [15:0] is_bank_idle;
+    wire [15:0] can_read;
+    wire [15:0] can_write;
+
+    generate for (i = 0; i < 16; i = i + 1) begin
+        wire [4:0] b = req_bank[i];
+        assign is_bank_idle[i] = req_valid[i] & bank_idle[b];
+        assign is_row_hit[i] = req_valid[i] & bank_active[b] & bank_row_valid[b] &
+                              (bank_open_row[b] == req_row[i]);
+        assign is_row_conflict[i] = req_valid[i] & bank_active[b] &
+                                   (bank_open_row[b] != req_row[i]);
+
+        wire twtr_ok = (cycles_since_write >= 10'd8);  // tWTR = 8
+        assign can_read[i] = is_row_hit[i] & ~req_is_write[i] & twtr_ok;
+        assign can_write[i] = is_row_hit[i] & req_is_write[i];
+    end endgenerate
+
+    // FR-FCFS priority:
+    // 1. Row hits (read or write ready)
+    // 2. Activations for oldest request
+    // 3. Precharges for row conflicts
+
+    // Find oldest row hit
+    wire has_row_hit = |(can_read | can_write);
+    wire [15:0] row_hit_mask = can_read | can_write;
+
+    // Priority encoder for row hits (oldest first)
+    wire [3:0] hit_idx;
+    wire [9:0] hit_ages[15:0];
+    generate for (i = 0; i < 16; i = i + 1) begin
+        assign hit_ages[i] = row_hit_mask[i] ? req_age[i] : 10'd0;
+    end endgenerate
+
+    // Find maximum age among row hits
+    wire [3:0] oldest_hit_idx;
+    wire [9:0] oldest_hit_age;
+
+    // Tree comparison for oldest (16 entries)
+    wire [3:0] cmp1[7:0];
+    wire [9:0] age1[7:0];
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign cmp1[i] = (hit_ages[i*2] >= hit_ages[i*2+1]) ? (i*2) : (i*2+1);
+        assign age1[i] = (hit_ages[i*2] >= hit_ages[i*2+1]) ? hit_ages[i*2] : hit_ages[i*2+1];
+    end endgenerate
+
+    wire [3:0] cmp2[3:0];
+    wire [9:0] age2[3:0];
+    generate for (i = 0; i < 4; i = i + 1) begin
+        assign cmp2[i] = (age1[i*2] >= age1[i*2+1]) ? cmp1[i*2] : cmp1[i*2+1];
+        assign age2[i] = (age1[i*2] >= age1[i*2+1]) ? age1[i*2] : age1[i*2+1];
+    end endgenerate
+
+    wire [3:0] cmp3[1:0];
+    wire [9:0] age3[1:0];
+    generate for (i = 0; i < 2; i = i + 1) begin
+        assign cmp3[i] = (age2[i*2] >= age2[i*2+1]) ? cmp2[i*2] : cmp2[i*2+1];
+        assign age3[i] = (age2[i*2] >= age2[i*2+1]) ? age2[i*2] : age2[i*2+1];
+    end endgenerate
+
+    assign oldest_hit_idx = (age3[0] >= age3[1]) ? cmp3[0] : cmp3[1];
+
+    // Find oldest request needing activation (bank idle)
+    wire [15:0] need_act_mask = req_valid & is_bank_idle & ~faw_violation;
+    wire has_act = |need_act_mask;
+
+    wire [3:0] oldest_act_idx;
+    wire [9:0] act_ages[15:0];
+    generate for (i = 0; i < 16; i = i + 1) begin
+        assign act_ages[i] = need_act_mask[i] ? req_age[i] : 10'd0;
+    end endgenerate
+
+    wire [3:0] acmp1[7:0];
+    wire [9:0] aage1[7:0];
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign acmp1[i] = (act_ages[i*2] >= act_ages[i*2+1]) ? (i*2) : (i*2+1);
+        assign aage1[i] = (act_ages[i*2] >= act_ages[i*2+1]) ? act_ages[i*2] : act_ages[i*2+1];
+    end endgenerate
+
+    wire [3:0] acmp2[3:0];
+    wire [9:0] aage2[3:0];
+    generate for (i = 0; i < 4; i = i + 1) begin
+        assign acmp2[i] = (aage1[i*2] >= aage1[i*2+1]) ? acmp1[i*2] : acmp1[i*2+1];
+        assign aage2[i] = (aage1[i*2] >= aage1[i*2+1]) ? aage1[i*2] : aage1[i*2+1];
+    end endgenerate
+
+    wire [3:0] acmp3[1:0];
+    wire [9:0] aage3[1:0];
+    generate for (i = 0; i < 2; i = i + 1) begin
+        assign acmp3[i] = (aage2[i*2] >= aage2[i*2+1]) ? acmp2[i*2] : acmp2[i*2+1];
+        assign aage3[i] = (aage2[i*2] >= aage2[i*2+1]) ? aage2[i*2] : aage2[i*2+1];
+    end endgenerate
+
+    assign oldest_act_idx = (aage3[0] >= aage3[1]) ? acmp3[0] : acmp3[1];
+
+    // Find oldest request needing precharge (row conflict)
+    wire [15:0] need_pre_mask = req_valid & is_row_conflict;
+    wire has_pre = |need_pre_mask;
+
+    wire [3:0] oldest_pre_idx;
+    wire [9:0] pre_ages[15:0];
+    generate for (i = 0; i < 16; i = i + 1) begin
+        assign pre_ages[i] = need_pre_mask[i] ? req_age[i] : 10'd0;
+    end endgenerate
+
+    wire [3:0] pcmp1[7:0];
+    wire [9:0] page1[7:0];
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign pcmp1[i] = (pre_ages[i*2] >= pre_ages[i*2+1]) ? (i*2) : (i*2+1);
+        assign page1[i] = (pre_ages[i*2] >= pre_ages[i*2+1]) ? pre_ages[i*2] : pre_ages[i*2+1];
+    end endgenerate
+
+    wire [3:0] pcmp2[3:0];
+    wire [9:0] page2[3:0];
+    generate for (i = 0; i < 4; i = i + 1) begin
+        assign pcmp2[i] = (page1[i*2] >= page1[i*2+1]) ? pcmp1[i*2] : pcmp1[i*2+1];
+        assign page2[i] = (page1[i*2] >= page1[i*2+1]) ? page1[i*2] : page1[i*2+1];
+    end endgenerate
+
+    wire [3:0] pcmp3[1:0];
+    wire [9:0] page3[1:0];
+    generate for (i = 0; i < 2; i = i + 1) begin
+        assign pcmp3[i] = (page2[i*2] >= page2[i*2+1]) ? pcmp2[i*2] : pcmp2[i*2+1];
+        assign page3[i] = (page2[i*2] >= page2[i*2+1]) ? page2[i*2] : page2[i*2+1];
+    end endgenerate
+
+    assign oldest_pre_idx = (page3[0] >= page3[1]) ? pcmp3[0] : pcmp3[1];
+
+    // Final selection: row hits > activations > precharges
+    wire select_hit = has_row_hit;
+    wire select_act = ~has_row_hit & has_act;
+    wire select_pre = ~has_row_hit & ~has_act & has_pre;
+
+    assign sel_valid = has_row_hit | has_act | has_pre;
+    assign sel_idx = select_hit ? oldest_hit_idx :
+                    select_act ? oldest_act_idx :
+                    oldest_pre_idx;
+
+    assign sel_bank = req_bank[sel_idx];
+    assign sel_row = req_row[sel_idx];
+    assign sel_col = {req_addr[sel_idx][10:6], 5'b0};
+    assign sel_is_write = req_is_write[sel_idx];
+    assign sel_mshr = req_mshr[sel_idx];
+
+    // Command selection
+    assign sel_cmd = select_hit ? (sel_is_write ? 3'b100 : 3'b011) :  // RD or WR
+                    select_act ? 3'b001 :  // ACT
+                    3'b010;  // PRE
+endmodule

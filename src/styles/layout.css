@@ -1,0 +1,145 @@
+/* ABOUTME: CSS Grid layout for VS Code-style application structure.
+   ABOUTME: Defines toolbar, sidebar, main view, and bottom panel areas. */
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-primary);
+  font-family: var(--font-family);
+  font-size: var(--font-size-md);
+  color: var(--text-primary);
+}
+
+/* Main application grid layout */
+#app {
+  display: grid;
+  grid-template-areas:
+    "toolbar  toolbar  toolbar"
+    "sidebar  main     main"
+    "sidebar  bottom   bottom";
+  grid-template-columns: var(--sidebar-width) 1fr;
+  grid-template-rows: var(--toolbar-height) 1fr var(--bottom-panel-height);
+  width: 100%;
+  height: 100vh;
+}
+
+/* Top toolbar area */
+#toolbar {
+  grid-area: toolbar;
+  background: var(--bg-tertiary);
+  border-bottom: 1px solid var(--border-primary);
+  display: flex;
+  align-items: center;
+  padding: 0 var(--spacing-sm);
+  gap: var(--spacing-sm);
+  z-index: var(--z-toolbar);
+}
+
+/* Left sidebar area */
+#sidebar {
+  grid-area: sidebar;
+  background: var(--bg-secondary);
+  border-right: 1px solid var(--border-primary);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  z-index: var(--z-panel);
+}
+
+/* Main 3D visualization area */
+#main-view {
+  grid-area: main;
+  background: var(--bg-primary);
+  position: relative;
+  overflow: hidden;
+}
+
+#canvas-container {
+  width: 100%;
+  height: 100%;
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
+/* Bottom panel area */
+#bottom-panel {
+  grid-area: bottom;
+  background: var(--bg-secondary);
+  border-top: 1px solid var(--border-primary);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  z-index: var(--z-panel);
+}
+
+/* Panel resize handle (future feature) */
+.resize-handle {
+  position: absolute;
+  background: transparent;
+  z-index: calc(var(--z-panel) + 1);
+}
+
+.resize-handle:hover {
+  background: var(--accent-primary);
+}
+
+.resize-handle.horizontal {
+  width: 100%;
+  height: 4px;
+  cursor: ns-resize;
+  top: 0;
+  left: 0;
+}
+
+.resize-handle.vertical {
+  width: 4px;
+  height: 100%;
+  cursor: ew-resize;
+  top: 0;
+  right: 0;
+}
+
+/* Collapsed states for layout flexibility */
+#app.sidebar-collapsed {
+  grid-template-columns: 0 1fr;
+}
+
+#app.sidebar-collapsed #sidebar {
+  display: none;
+}
+
+#app.bottom-collapsed {
+  grid-template-rows: var(--toolbar-height) 1fr 0;
+}
+
+#app.bottom-collapsed #bottom-panel {
+  display: none;
+}
+
+/* Error overlay (from Phase 1) */
+#error-display {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  background: var(--bg-secondary);
+  border: 1px solid var(--status-error);
+  border-radius: 8px;
+  padding: var(--spacing-xl) 32px;
+  color: var(--status-error);
+  text-align: center;
+  display: none;
+  z-index: var(--z-modal);
+}
+
+#error-display h2 {
+  margin-bottom: var(--spacing-md);
+}

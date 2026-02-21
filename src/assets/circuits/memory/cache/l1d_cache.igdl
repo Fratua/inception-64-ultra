@@ -1,0 +1,516 @@
+// ABOUTME: L1 Data Cache top-level integration per spec Section 5.2.
+// ABOUTME: 64KB, 8-way, 4-cycle hit, 2 load + 1 store ports, non-blocking, ~340K gates.
+
+module l1d_cache(
+    input clk,
+    input rst,
+
+    // Load port 0 (from load AGU 0)
+    input load_valid_0,
+    input [63:0] load_vaddr_0,
+    input [2:0] load_size_0,
+    input load_unsigned_0,
+    input [6:0] load_lq_idx_0,
+    input load_thread_0,
+
+    // Load port 1 (from load AGU 1)
+    input load_valid_1,
+    input [63:0] load_vaddr_1,
+    input [2:0] load_size_1,
+    input load_unsigned_1,
+    input [6:0] load_lq_idx_1,
+    input load_thread_1,
+
+    // Store port (from store queue)
+    input store_valid,
+    input [63:0] store_paddr,  // Physical address (already translated)
+    input [63:0] store_data,
+    input [2:0] store_size,
+    input [5:0] store_sq_idx,
+    input store_thread,
+
+    // D-TLB interface
+    input dtlb_hit_0,
+    input [43:0] dtlb_ppn_0,
+    input dtlb_exc_0,
+    input [3:0] dtlb_cause_0,
+
+    input dtlb_hit_1,
+    input [43:0] dtlb_ppn_1,
+    input dtlb_exc_1,
+    input [3:0] dtlb_cause_1,
+
+    // Store queue interface (for forwarding)
+    input [55:0] sq_valid,
+    input [55:0] sq_addr_valid,
+    input [55:0] sq_data_valid,
+    input [63:0] sq_addr[55:0],
+    input [63:0] sq_data[55:0],
+    input [2:0] sq_size[55:0],
+    input [5:0] sq_head,
+    input [5:0] sq_tail,
+    input [5:0] load_sq_pos_0,
+    input [5:0] load_sq_pos_1,
+
+    // Load responses
+    output load_hit_0,
+    output [63:0] load_data_0,
+    output [6:0] load_lq_idx_out_0,
+    output load_exc_0,
+    output [3:0] load_cause_0,
+
+    output load_hit_1,
+    output [63:0] load_data_1,
+    output [6:0] load_lq_idx_out_1,
+    output load_exc_1,
+    output [3:0] load_cause_1,
+
+    // Store complete
+    output store_complete,
+    output [5:0] store_sq_idx_out,
+
+    // L2 interface
+    output l2_req_valid,
+    output [63:0] l2_req_addr,
+    output l2_req_is_write,
+    output [511:0] l2_req_data,    // For writebacks
+    output [3:0] l2_req_mshr_idx,
+
+    input l2_resp_valid,
+    input [63:0] l2_resp_data,
+    input [2:0] l2_resp_chunk,
+    input [3:0] l2_resp_mshr_idx,
+
+    // Stall outputs
+    output stall_load_0,
+    output stall_load_1,
+    output stall_store,
+
+    // Invalidation interface (snoops)
+    input invalidate_valid,
+    input [63:0] invalidate_addr,
+    input invalidate_all,
+
+    // Flush
+    input flush,
+    input flush_thread
+);
+    // Physical address composition
+    wire [63:0] paddr_0 = {dtlb_ppn_0, load_vaddr_0[11:0]};
+    wire [63:0] paddr_1 = {dtlb_ppn_1, load_vaddr_1[11:0]};
+
+    // Stage 1: TLB check and tag lookup
+    wire s1_valid_0, s1_valid_1;
+    wire [63:0] s1_paddr_0, s1_paddr_1;
+    wire [6:0] s1_lq_0, s1_lq_1;
+    wire [2:0] s1_size_0, s1_size_1;
+    wire s1_unsigned_0, s1_unsigned_1;
+    wire s1_thread_0, s1_thread_1;
+    wire s1_tlb_exc_0, s1_tlb_exc_1;
+    wire [3:0] s1_tlb_cause_0, s1_tlb_cause_1;
+
+    // Pipeline stage 1 registers
+    wire next_s1_valid_0 = load_valid_0 & dtlb_hit_0;
+    wire next_s1_valid_1 = load_valid_1 & dtlb_hit_1;
+
+    dff s1v0_ff(.d(next_s1_valid_0), .clk(clk), .q(s1_valid_0), .qn());
+    dff s1v1_ff(.d(next_s1_valid_1), .clk(clk), .q(s1_valid_1), .qn());
+
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        dff s1pa0_ff(.d(paddr_0[bit]), .clk(clk), .q(s1_paddr_0[bit]), .qn());
+        dff s1pa1_ff(.d(paddr_1[bit]), .clk(clk), .q(s1_paddr_1[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 7; bit = bit + 1) begin
+        dff s1lq0_ff(.d(load_lq_idx_0[bit]), .clk(clk), .q(s1_lq_0[bit]), .qn());
+        dff s1lq1_ff(.d(load_lq_idx_1[bit]), .clk(clk), .q(s1_lq_1[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff s1sz0_ff(.d(load_size_0[bit]), .clk(clk), .q(s1_size_0[bit]), .qn());
+        dff s1sz1_ff(.d(load_size_1[bit]), .clk(clk), .q(s1_size_1[bit]), .qn());
+    end endgenerate
+
+    dff s1u0_ff(.d(load_unsigned_0), .clk(clk), .q(s1_unsigned_0), .qn());
+    dff s1u1_ff(.d(load_unsigned_1), .clk(clk), .q(s1_unsigned_1), .qn());
+    dff s1t0_ff(.d(load_thread_0), .clk(clk), .q(s1_thread_0), .qn());
+    dff s1t1_ff(.d(load_thread_1), .clk(clk), .q(s1_thread_1), .qn());
+    dff s1e0_ff(.d(dtlb_exc_0), .clk(clk), .q(s1_tlb_exc_0), .qn());
+    dff s1e1_ff(.d(dtlb_exc_1), .clk(clk), .q(s1_tlb_exc_1), .qn());
+
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        dff s1c0_ff(.d(dtlb_cause_0[bit]), .clk(clk), .q(s1_tlb_cause_0[bit]), .qn());
+        dff s1c1_ff(.d(dtlb_cause_1[bit]), .clk(clk), .q(s1_tlb_cause_1[bit]), .qn());
+    end endgenerate
+
+    // Tag array
+    wire tag_hit_0, tag_hit_1;
+    wire [2:0] tag_way_0, tag_way_1;
+    wire [6:0] tag_set_0, tag_set_1;
+    wire [2:0] victim_way;
+    wire victim_dirty;
+    wire [50:0] victim_tag;
+
+    l1d_tag_array tags(
+        .clk(clk),
+        .rst(rst),
+        .lookup_valid_0(load_valid_0 & dtlb_hit_0),
+        .lookup_paddr_0(paddr_0),
+        .hit_0(tag_hit_0),
+        .hit_way_0(tag_way_0),
+        .hit_set_0(tag_set_0),
+        .lookup_valid_1(load_valid_1 & dtlb_hit_1),
+        .lookup_paddr_1(paddr_1),
+        .hit_1(tag_hit_1),
+        .hit_way_1(tag_way_1),
+        .hit_set_1(tag_set_1),
+        .victim_way(victim_way),
+        .victim_dirty(victim_dirty),
+        .victim_tag(victim_tag),
+        .fill_en(fill_write_en),
+        .fill_set_idx(fill_set),
+        .fill_way(fill_way),
+        .fill_tag(fill_tag),
+        .fill_mesi(2'b10),  // Exclusive on fill
+        .mesi_update_en(store_cache_write),
+        .mesi_set_idx(store_paddr[12:6]),
+        .mesi_way(store_tag_way),
+        .mesi_new(2'b11),  // Modified on store
+        .invalidate_en(invalidate_valid & ~invalidate_all),
+        .invalidate_set_idx(invalidate_addr[12:6]),
+        .invalidate_way(3'd0),
+        .flush_all(invalidate_all)
+    );
+
+    // Store tag lookup (for store hit detection)
+    // Simplified: assume store always hits (RMW would need miss handling)
+    wire [2:0] store_tag_way = 3'd0;  // Simplified
+    wire store_hit = 1'b1;  // Simplified
+
+    // Data array
+    wire [63:0] data_out_0, data_out_1;
+    wire data_valid_0, data_valid_1;
+
+    l1d_data_array data(
+        .clk(clk),
+        .rst(rst),
+        .read_valid_0(s1_valid_0),
+        .read_set_0(s1_paddr_0[12:6]),
+        .read_way_0(tag_way_0),
+        .read_offset_0(s1_paddr_0[5:0]),
+        .read_size_0(s1_size_0),
+        .read_unsigned_0(s1_unsigned_0),
+        .read_data_0(data_out_0),
+        .read_data_valid_0(data_valid_0),
+        .read_valid_1(s1_valid_1),
+        .read_set_1(s1_paddr_1[12:6]),
+        .read_way_1(tag_way_1),
+        .read_offset_1(s1_paddr_1[5:0]),
+        .read_size_1(s1_size_1),
+        .read_unsigned_1(s1_unsigned_1),
+        .read_data_1(data_out_1),
+        .read_data_valid_1(data_valid_1),
+        .store_valid(store_cache_write),
+        .store_set(store_paddr[12:6]),
+        .store_way(store_tag_way),
+        .store_offset(store_paddr[5:0]),
+        .store_size(store_size),
+        .store_data(store_data),
+        .fill_valid(fill_write_en),
+        .fill_set(fill_set),
+        .fill_way(fill_way),
+        .fill_data(fill_data),
+        .evict_read_valid(1'b0),
+        .evict_set(7'd0),
+        .evict_way(3'd0),
+        .evict_data()
+    );
+
+    // Store forwarding
+    wire [1:0] stfwd_valid, stfwd_partial;
+    wire [63:0] stfwd_data[1:0];
+    wire [5:0] stfwd_sq[1:0];
+
+    l1d_store_forward stfwd(
+        .load_valid({s1_valid_1, s1_valid_0}),
+        .load_addr({s1_paddr_1, s1_paddr_0}),
+        .load_size({s1_size_1, s1_size_0}),
+        .load_lq_idx({s1_lq_1, s1_lq_0}),
+        .sq_valid(sq_valid),
+        .sq_addr_valid(sq_addr_valid),
+        .sq_data_valid(sq_data_valid),
+        .sq_addr(sq_addr),
+        .sq_data(sq_data),
+        .sq_size(sq_size),
+        .sq_head(sq_head),
+        .sq_tail(sq_tail),
+        .load_sq_pos({load_sq_pos_1, load_sq_pos_0}),
+        .forward_valid(stfwd_valid),
+        .forward_partial(stfwd_partial),
+        .forward_data(stfwd_data),
+        .forward_sq_idx(stfwd_sq)
+    );
+
+    // Write buffer
+    wire wb_store_accepted, wb_store_coalesced;
+    wire [2:0] wb_store_entry;
+    wire wb_full;
+    wire wb_cache_write_valid;
+    wire [63:0] wb_cache_write_addr;
+    wire [511:0] wb_cache_write_data;
+    wire [63:0] wb_cache_write_mask;
+    wire [1:0] wb_fwd_hit, wb_fwd_full;
+    wire [63:0] wb_fwd_data[1:0];
+
+    l1d_write_buffer wb(
+        .clk(clk),
+        .rst(rst),
+        .store_valid(store_valid & store_hit),
+        .store_addr(store_paddr),
+        .store_data(store_data),
+        .store_offset(store_paddr[5:0]),
+        .store_size(store_size),
+        .store_thread(store_thread),
+        .store_accepted(wb_store_accepted),
+        .store_coalesced(wb_store_coalesced),
+        .store_entry(wb_store_entry),
+        .buffer_full(wb_full),
+        .retire_valid(1'b1),  // Auto-retire for simplicity
+        .retire_entry(wb_store_entry),
+        .cache_write_valid(wb_cache_write_valid),
+        .cache_write_addr(wb_cache_write_addr),
+        .cache_write_data(wb_cache_write_data),
+        .cache_write_byte_mask(wb_cache_write_mask),
+        .cache_write_done(store_cache_write),
+        .fwd_valid({s1_valid_1, s1_valid_0}),
+        .fwd_addr({s1_paddr_1, s1_paddr_0}),
+        .fwd_offset({s1_paddr_1[5:0], s1_paddr_0[5:0]}),
+        .fwd_size({s1_size_1, s1_size_0}),
+        .fwd_hit(wb_fwd_hit),
+        .fwd_full_hit(wb_fwd_full),
+        .fwd_data(wb_fwd_data),
+        .flush(flush),
+        .flush_thread(flush_thread)
+    );
+
+    // MSHR
+    wire mshr_accepted_0, mshr_merged_0;
+    wire mshr_accepted_1, mshr_merged_1;
+    wire [3:0] mshr_idx_0, mshr_idx_1;
+    wire mshr_full;
+    wire mshr_l2_req_valid;
+    wire [63:0] mshr_l2_req_addr;
+    wire mshr_l2_req_is_store;
+    wire [3:0] mshr_l2_req_idx;
+
+    // Miss detection (stage 2)
+    wire s2_valid_0, s2_valid_1;
+    wire s2_hit_0, s2_hit_1;
+
+    dff s2v0_ff(.d(s1_valid_0), .clk(clk), .q(s2_valid_0), .qn());
+    dff s2v1_ff(.d(s1_valid_1), .clk(clk), .q(s2_valid_1), .qn());
+    dff s2h0_ff(.d(tag_hit_0), .clk(clk), .q(s2_hit_0), .qn());
+    dff s2h1_ff(.d(tag_hit_1), .clk(clk), .q(s2_hit_1), .qn());
+
+    wire is_miss_0 = s2_valid_0 & ~s2_hit_0 & ~stfwd_valid[0] & ~wb_fwd_full[0];
+    wire is_miss_1 = s2_valid_1 & ~s2_hit_1 & ~stfwd_valid[1] & ~wb_fwd_full[1];
+
+    // Pipeline more signals to stage 2
+    wire [63:0] s2_paddr_0, s2_paddr_1;
+    wire [6:0] s2_lq_0, s2_lq_1;
+    wire [2:0] s2_size_0, s2_size_1;
+    wire s2_thread_0, s2_thread_1;
+
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        dff s2pa0_ff(.d(s1_paddr_0[bit]), .clk(clk), .q(s2_paddr_0[bit]), .qn());
+        dff s2pa1_ff(.d(s1_paddr_1[bit]), .clk(clk), .q(s2_paddr_1[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 7; bit = bit + 1) begin
+        dff s2lq0_ff(.d(s1_lq_0[bit]), .clk(clk), .q(s2_lq_0[bit]), .qn());
+        dff s2lq1_ff(.d(s1_lq_1[bit]), .clk(clk), .q(s2_lq_1[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff s2sz0_ff(.d(s1_size_0[bit]), .clk(clk), .q(s2_size_0[bit]), .qn());
+        dff s2sz1_ff(.d(s1_size_1[bit]), .clk(clk), .q(s2_size_1[bit]), .qn());
+    end endgenerate
+
+    dff s2t0_ff(.d(s1_thread_0), .clk(clk), .q(s2_thread_0), .qn());
+    dff s2t1_ff(.d(s1_thread_1), .clk(clk), .q(s2_thread_1), .qn());
+
+    l1d_mshr mshr(
+        .clk(clk),
+        .rst(rst),
+        .miss_valid_0(is_miss_0),
+        .miss_addr_0({s2_paddr_0[63:6], 6'b0}),
+        .miss_set_0(s2_paddr_0[12:6]),
+        .miss_way_0(victim_way),
+        .miss_thread_0(s2_thread_0),
+        .miss_lq_0(s2_lq_0),
+        .miss_offset_0(s2_paddr_0[5:0]),
+        .miss_size_0(s2_size_0),
+        .miss_valid_1(is_miss_1),
+        .miss_addr_1({s2_paddr_1[63:6], 6'b0}),
+        .miss_set_1(s2_paddr_1[12:6]),
+        .miss_way_1(victim_way),
+        .miss_thread_1(s2_thread_1),
+        .miss_lq_1(s2_lq_1),
+        .miss_offset_1(s2_paddr_1[5:0]),
+        .miss_size_1(s2_size_1),
+        .store_miss_valid(1'b0),  // Simplified: stores always hit
+        .store_miss_addr(64'd0),
+        .store_miss_set(7'd0),
+        .store_miss_way(3'd0),
+        .store_miss_thread(1'b0),
+        .store_miss_sq(6'd0),
+        .miss_accepted_0(mshr_accepted_0),
+        .miss_merged_0(mshr_merged_0),
+        .miss_mshr_0(mshr_idx_0),
+        .miss_accepted_1(mshr_accepted_1),
+        .miss_merged_1(mshr_merged_1),
+        .miss_mshr_1(mshr_idx_1),
+        .store_miss_accepted(),
+        .store_miss_mshr(),
+        .mshr_full(mshr_full),
+        .l2_req_valid(mshr_l2_req_valid),
+        .l2_req_addr(mshr_l2_req_addr),
+        .l2_req_is_store(mshr_l2_req_is_store),
+        .l2_req_mshr_idx(mshr_l2_req_idx),
+        .l2_resp_valid(l2_resp_valid),
+        .l2_resp_mshr_idx(l2_resp_mshr_idx),
+        .l2_resp_start(l2_resp_chunk == 3'd0),
+        .l2_resp_complete(l2_resp_chunk == 3'd7),
+        .fill_write_complete(fill_write_complete),
+        .fill_mshr_idx(fill_complete_mshr),
+        .wakeup_valid(),
+        .wakeup_lq(),
+        .wakeup_data(),
+        .entry_valid(),
+        .entry_state(),
+        .flush(flush),
+        .flush_thread(flush_thread)
+    );
+
+    // Fill buffer (similar to L1I)
+    wire fill_complete;
+    wire [6:0] fill_complete_set;
+    wire [2:0] fill_complete_way;
+    wire [511:0] fill_complete_data;
+    wire [3:0] fill_complete_mshr;
+
+    // Fill write to arrays
+    wire fill_write_en = fill_complete;
+    wire [6:0] fill_set = fill_complete_set;
+    wire [2:0] fill_way = fill_complete_way;
+    wire [50:0] fill_tag = mshr_l2_req_addr[63:13];
+    wire [511:0] fill_data = fill_complete_data;
+
+    // Fill complete delay
+    wire fill_write_complete;
+    dff fwc_ff(.d(fill_write_en), .clk(clk), .q(fill_write_complete), .qn());
+
+    // Store cache write
+    wire store_cache_write = wb_cache_write_valid;
+
+    // Output generation
+    // Stage 3/4: Final outputs with forwarding mux
+
+    // Select data source: cache hit, store forward, or write buffer forward
+    wire use_stfwd_0 = stfwd_valid[0];
+    wire use_wb_0 = ~stfwd_valid[0] & wb_fwd_full[0];
+    wire use_cache_0 = ~stfwd_valid[0] & ~wb_fwd_full[0] & tag_hit_0;
+
+    wire use_stfwd_1 = stfwd_valid[1];
+    wire use_wb_1 = ~stfwd_valid[1] & wb_fwd_full[1];
+    wire use_cache_1 = ~stfwd_valid[1] & ~wb_fwd_full[1] & tag_hit_1;
+
+    wire [63:0] final_data_0 = use_stfwd_0 ? stfwd_data[0] :
+                              use_wb_0 ? wb_fwd_data[0] :
+                              data_out_0;
+
+    wire [63:0] final_data_1 = use_stfwd_1 ? stfwd_data[1] :
+                              use_wb_1 ? wb_fwd_data[1] :
+                              data_out_1;
+
+    wire final_hit_0 = use_stfwd_0 | use_wb_0 | use_cache_0;
+    wire final_hit_1 = use_stfwd_1 | use_wb_1 | use_cache_1;
+
+    // Register outputs (pipeline stage 3->4)
+    wire s3_valid_0, s3_valid_1;
+    wire s3_hit_0, s3_hit_1;
+    wire [63:0] s3_data_0, s3_data_1;
+    wire [6:0] s3_lq_0, s3_lq_1;
+    wire s3_exc_0, s3_exc_1;
+    wire [3:0] s3_cause_0, s3_cause_1;
+
+    dff s3v0_ff(.d(s2_valid_0), .clk(clk), .q(s3_valid_0), .qn());
+    dff s3v1_ff(.d(s2_valid_1), .clk(clk), .q(s3_valid_1), .qn());
+    dff s3h0_ff(.d(final_hit_0), .clk(clk), .q(s3_hit_0), .qn());
+    dff s3h1_ff(.d(final_hit_1), .clk(clk), .q(s3_hit_1), .qn());
+
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        dff s3d0_ff(.d(final_data_0[bit]), .clk(clk), .q(s3_data_0[bit]), .qn());
+        dff s3d1_ff(.d(final_data_1[bit]), .clk(clk), .q(s3_data_1[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 7; bit = bit + 1) begin
+        dff s3lq0_ff(.d(s2_lq_0[bit]), .clk(clk), .q(s3_lq_0[bit]), .qn());
+        dff s3lq1_ff(.d(s2_lq_1[bit]), .clk(clk), .q(s3_lq_1[bit]), .qn());
+    end endgenerate
+
+    // Pipeline exceptions
+    wire s2_exc_0, s2_exc_1;
+    wire [3:0] s2_cause_0, s2_cause_1;
+
+    dff s2e0_ff(.d(s1_tlb_exc_0), .clk(clk), .q(s2_exc_0), .qn());
+    dff s2e1_ff(.d(s1_tlb_exc_1), .clk(clk), .q(s2_exc_1), .qn());
+
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        dff s2c0_ff(.d(s1_tlb_cause_0[bit]), .clk(clk), .q(s2_cause_0[bit]), .qn());
+        dff s2c1_ff(.d(s1_tlb_cause_1[bit]), .clk(clk), .q(s2_cause_1[bit]), .qn());
+    end endgenerate
+
+    dff s3e0_ff(.d(s2_exc_0), .clk(clk), .q(s3_exc_0), .qn());
+    dff s3e1_ff(.d(s2_exc_1), .clk(clk), .q(s3_exc_1), .qn());
+
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        dff s3c0_ff(.d(s2_cause_0[bit]), .clk(clk), .q(s3_cause_0[bit]), .qn());
+        dff s3c1_ff(.d(s2_cause_1[bit]), .clk(clk), .q(s3_cause_1[bit]), .qn());
+    end endgenerate
+
+    // Final outputs
+    assign load_hit_0 = s3_valid_0 & s3_hit_0 & ~s3_exc_0;
+    assign load_data_0 = s3_data_0;
+    assign load_lq_idx_out_0 = s3_lq_0;
+    assign load_exc_0 = s3_exc_0;
+    assign load_cause_0 = s3_cause_0;
+
+    assign load_hit_1 = s3_valid_1 & s3_hit_1 & ~s3_exc_1;
+    assign load_data_1 = s3_data_1;
+    assign load_lq_idx_out_1 = s3_lq_1;
+    assign load_exc_1 = s3_exc_1;
+    assign load_cause_1 = s3_cause_1;
+
+    assign store_complete = wb_store_accepted;
+    assign store_sq_idx_out = store_sq_idx;
+
+    // L2 interface
+    assign l2_req_valid = mshr_l2_req_valid;
+    assign l2_req_addr = mshr_l2_req_addr;
+    assign l2_req_is_write = mshr_l2_req_is_store;
+    assign l2_req_data = 512'd0;  // Writebacks not fully implemented
+    assign l2_req_mshr_idx = mshr_l2_req_idx;
+
+    // Stalls
+    assign stall_load_0 = mshr_full & is_miss_0;
+    assign stall_load_1 = mshr_full & is_miss_1;
+    assign stall_store = wb_full;
+
+    // Fill buffer (simplified - reuse L1I pattern conceptually)
+    assign fill_complete = l2_resp_valid & (l2_resp_chunk == 3'd7);
+    assign fill_complete_set = mshr_l2_req_addr[12:6];  // Simplified
+    assign fill_complete_way = victim_way;
+    assign fill_complete_data = 512'd0;  // Would accumulate from l2_resp_data
+    assign fill_complete_mshr = l2_resp_mshr_idx;
+endmodule

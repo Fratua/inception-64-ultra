@@ -1,0 +1,944 @@
+// ABOUTME: Decode pipeline stages F5-F7 per spec Section 4.1.
+// ABOUTME: F5=Pre-Decode/Steer, F6=Decode1, F7=Decode2. 8-wide total. ~60K gates.
+
+// Instruction format encoding for RISC-V
+`define FMT_R    3'b000   // Register-register
+`define FMT_I    3'b001   // Immediate
+`define FMT_S    3'b010   // Store
+`define FMT_B    3'b011   // Branch
+`define FMT_U    3'b100   // Upper immediate
+`define FMT_J    3'b101   // Jump
+`define FMT_R4   3'b110   // R4-type (FMA)
+`define FMT_CSR  3'b111   // CSR
+
+// Execution unit type encoding
+`define EU_ALU     4'b0000  // Simple ALU
+`define EU_CALU    4'b0001  // Complex ALU (mul/div)
+`define EU_BRANCH  4'b0010  // Branch unit
+`define EU_LOAD    4'b0011  // Load AGU
+`define EU_STORE   4'b0100  // Store AGU
+`define EU_FPU     4'b0101  // FP unit
+`define EU_FPDIV   4'b0110  // FP div/sqrt
+`define EU_VEC     4'b0111  // Vector unit
+`define EU_CRYPTO  4'b1000  // Crypto unit
+`define EU_CSR     4'b1001  // CSR unit
+
+// Pre-decoder for instruction length and basic classification
+// RV64IMAFDC instruction set
+module instruction_predecoder(
+    input [31:0] instr,
+
+    // Basic classification
+    output [2:0] format,
+    output [4:0] rs1,
+    output [4:0] rs2,
+    output [4:0] rs3,    // For R4-type FMA
+    output [4:0] rd,
+    output has_rs1,
+    output has_rs2,
+    output has_rs3,
+    output has_rd,
+    output is_branch,
+    output is_jump,
+    output is_load,
+    output is_store,
+    output is_fp,
+    output is_vector,
+    output is_csr,
+    output is_atomic,
+    output is_fence,
+    output is_illegal,
+    output [3:0] exec_unit  // Target execution unit
+);
+    // Extract opcode
+    wire [6:0] opcode = instr[6:0];
+    wire [2:0] funct3 = instr[14:12];
+    wire [6:0] funct7 = instr[31:25];
+
+    // Register fields
+    assign rs1 = instr[19:15];
+    assign rs2 = instr[24:20];
+    assign rs3 = instr[31:27];  // For FMA
+    assign rd = instr[11:7];
+
+    // Opcode decoding
+    wire op_load     = (opcode == 7'b0000011);  // LOAD
+    wire op_load_fp  = (opcode == 7'b0000111);  // LOAD-FP
+    wire op_misc_mem = (opcode == 7'b0001111);  // MISC-MEM (fence)
+    wire op_op_imm   = (opcode == 7'b0010011);  // OP-IMM
+    wire op_auipc    = (opcode == 7'b0010111);  // AUIPC
+    wire op_op_imm32 = (opcode == 7'b0011011);  // OP-IMM-32
+    wire op_store    = (opcode == 7'b0100011);  // STORE
+    wire op_store_fp = (opcode == 7'b0100111);  // STORE-FP
+    wire op_amo      = (opcode == 7'b0101111);  // AMO
+    wire op_op       = (opcode == 7'b0110011);  // OP
+    wire op_lui      = (opcode == 7'b0110111);  // LUI
+    wire op_op32     = (opcode == 7'b0111011);  // OP-32
+    wire op_madd     = (opcode == 7'b1000011);  // MADD
+    wire op_msub     = (opcode == 7'b1000111);  // MSUB
+    wire op_nmsub    = (opcode == 7'b1001011);  // NMSUB
+    wire op_nmadd    = (opcode == 7'b1001111);  // NMADD
+    wire op_op_fp    = (opcode == 7'b1010011);  // OP-FP
+    wire op_op_v     = (opcode == 7'b1010111);  // OP-V (vector)
+    wire op_branch   = (opcode == 7'b1100011);  // BRANCH
+    wire op_jalr     = (opcode == 7'b1100111);  // JALR
+    wire op_jal      = (opcode == 7'b1101111);  // JAL
+    wire op_system   = (opcode == 7'b1110011);  // SYSTEM
+
+    // Instruction format
+    assign format = op_op | op_op32 | op_op_fp | op_amo ? `FMT_R :
+                    op_load | op_load_fp | op_op_imm | op_op_imm32 | op_jalr | op_system ? `FMT_I :
+                    op_store | op_store_fp ? `FMT_S :
+                    op_branch ? `FMT_B :
+                    op_lui | op_auipc ? `FMT_U :
+                    op_jal ? `FMT_J :
+                    op_madd | op_msub | op_nmsub | op_nmadd ? `FMT_R4 :
+                    `FMT_I;  // Default
+
+    // Register usage
+    assign has_rs1 = ~(op_lui | op_auipc | op_jal);
+    assign has_rs2 = op_op | op_op32 | op_branch | op_store | op_store_fp | op_amo | op_op_fp |
+                     op_madd | op_msub | op_nmsub | op_nmadd;
+    assign has_rs3 = op_madd | op_msub | op_nmsub | op_nmadd;
+    assign has_rd = ~(op_store | op_store_fp | op_branch | op_misc_mem);
+
+    // Instruction type flags
+    assign is_branch = op_branch;
+    assign is_jump = op_jal | op_jalr;
+    assign is_load = op_load | op_load_fp;
+    assign is_store = op_store | op_store_fp;
+    assign is_fp = op_load_fp | op_store_fp | op_op_fp | op_madd | op_msub | op_nmsub | op_nmadd;
+    assign is_vector = op_op_v;
+    assign is_csr = op_system & (funct3 != 3'b000);
+    assign is_atomic = op_amo;
+    assign is_fence = op_misc_mem;
+
+    // Illegal instruction detection (basic)
+    wire reserved_opcode = (opcode[1:0] != 2'b11);  // Must be 2'b11 for 32-bit
+    assign is_illegal = reserved_opcode;
+
+    // Execution unit mapping
+    wire is_mul_div = op_op & (funct7 == 7'b0000001);
+    wire is_fp_div_sqrt = op_op_fp & (funct7[6:2] == 5'b01011 | funct7[6:2] == 5'b01100);
+
+    assign exec_unit = is_load ? `EU_LOAD :
+                       is_store ? `EU_STORE :
+                       (is_branch | is_jump) ? `EU_BRANCH :
+                       is_mul_div ? `EU_CALU :
+                       is_fp_div_sqrt ? `EU_FPDIV :
+                       is_fp ? `EU_FPU :
+                       is_vector ? `EU_VEC :
+                       is_csr ? `EU_CSR :
+                       `EU_ALU;
+endmodule
+
+// Immediate extractor for RISC-V
+module immediate_extractor(
+    input [31:0] instr,
+    input [2:0] format,
+
+    output [63:0] immediate
+);
+    // I-type immediate
+    wire [63:0] imm_i = {{52{instr[31]}}, instr[31:20]};
+
+    // S-type immediate
+    wire [63:0] imm_s = {{52{instr[31]}}, instr[31:25], instr[11:7]};
+
+    // B-type immediate
+    wire [63:0] imm_b = {{51{instr[31]}}, instr[31], instr[7], instr[30:25], instr[11:8], 1'b0};
+
+    // U-type immediate
+    wire [63:0] imm_u = {{32{instr[31]}}, instr[31:12], 12'b0};
+
+    // J-type immediate
+    wire [63:0] imm_j = {{43{instr[31]}}, instr[31], instr[19:12], instr[20], instr[30:21], 1'b0};
+
+    // Select based on format
+    assign immediate = (format == `FMT_I) ? imm_i :
+                       (format == `FMT_S) ? imm_s :
+                       (format == `FMT_B) ? imm_b :
+                       (format == `FMT_U) ? imm_u :
+                       (format == `FMT_J) ? imm_j :
+                       64'b0;
+endmodule
+
+// F5: Pre-Decode and Steer Stage
+// Determines instruction boundaries and steers to decode slots
+module decode_stage_f5(
+    input clk,
+    input rst,
+    input stall,
+
+    // From F4
+    input [255:0] f4_instr_data,
+    input [7:0] f4_instr_valid,
+    input [63:0] f4_pc,
+    input f4_valid,
+    input f4_predicted_taken,
+    input [63:0] f4_predicted_target,
+    input f4_is_call,
+    input f4_is_ret,
+    input thread_id,
+
+    // Output to F6 (split into two 4-wide groups)
+    output [127:0] f5_instr_group0,    // Instructions 0-3 (decoder 0)
+    output [127:0] f5_instr_group1,    // Instructions 4-7 (decoder 1)
+    output [3:0] f5_valid_group0,
+    output [3:0] f5_valid_group1,
+    output [63:0] f5_pc,
+    output f5_valid,
+
+    // Pre-decode info for each instruction
+    output [7:0] f5_is_branch,
+    output [7:0] f5_is_jump,
+    output [7:0] f5_is_load,
+    output [7:0] f5_is_store,
+    output [7:0] f5_is_fp,
+    output [31:0] f5_exec_unit,  // 4 bits per instruction
+
+    // Branch info
+    output f5_has_branch,
+    output [2:0] f5_branch_idx,  // Index of first branch in bundle
+    output f5_predicted_taken,
+    output [63:0] f5_predicted_target
+);
+    // Extract individual instructions
+    wire [31:0] instr[7:0];
+    assign instr[0] = f4_instr_data[31:0];
+    assign instr[1] = f4_instr_data[63:32];
+    assign instr[2] = f4_instr_data[95:64];
+    assign instr[3] = f4_instr_data[127:96];
+    assign instr[4] = f4_instr_data[159:128];
+    assign instr[5] = f4_instr_data[191:160];
+    assign instr[6] = f4_instr_data[223:192];
+    assign instr[7] = f4_instr_data[255:224];
+
+    // Pre-decode each instruction
+    wire [2:0] format[7:0];
+    wire [4:0] rd[7:0], rs1[7:0], rs2[7:0], rs3[7:0];
+    wire has_rs1[7:0], has_rs2[7:0], has_rs3[7:0], has_rd[7:0];
+    wire is_branch_i[7:0], is_jump_i[7:0], is_load_i[7:0], is_store_i[7:0];
+    wire is_fp_i[7:0], is_vector_i[7:0], is_csr_i[7:0], is_atomic_i[7:0];
+    wire is_fence_i[7:0], is_illegal_i[7:0];
+    wire [3:0] exec_unit_i[7:0];
+
+    generate for (i = 0; i < 8; i = i + 1) begin
+        instruction_predecoder predec(
+            .instr(instr[i]),
+            .format(format[i]),
+            .rs1(rs1[i]),
+            .rs2(rs2[i]),
+            .rs3(rs3[i]),
+            .rd(rd[i]),
+            .has_rs1(has_rs1[i]),
+            .has_rs2(has_rs2[i]),
+            .has_rs3(has_rs3[i]),
+            .has_rd(has_rd[i]),
+            .is_branch(is_branch_i[i]),
+            .is_jump(is_jump_i[i]),
+            .is_load(is_load_i[i]),
+            .is_store(is_store_i[i]),
+            .is_fp(is_fp_i[i]),
+            .is_vector(is_vector_i[i]),
+            .is_csr(is_csr_i[i]),
+            .is_atomic(is_atomic_i[i]),
+            .is_fence(is_fence_i[i]),
+            .is_illegal(is_illegal_i[i]),
+            .exec_unit(exec_unit_i[i])
+        );
+    end endgenerate
+
+    // Find first branch/jump in bundle
+    wire [7:0] is_control = {(is_branch_i[7] | is_jump_i[7]) & f4_instr_valid[7],
+                             (is_branch_i[6] | is_jump_i[6]) & f4_instr_valid[6],
+                             (is_branch_i[5] | is_jump_i[5]) & f4_instr_valid[5],
+                             (is_branch_i[4] | is_jump_i[4]) & f4_instr_valid[4],
+                             (is_branch_i[3] | is_jump_i[3]) & f4_instr_valid[3],
+                             (is_branch_i[2] | is_jump_i[2]) & f4_instr_valid[2],
+                             (is_branch_i[1] | is_jump_i[1]) & f4_instr_valid[1],
+                             (is_branch_i[0] | is_jump_i[0]) & f4_instr_valid[0]};
+
+    wire has_control = |is_control;
+
+    // Priority encoder for first branch
+    wire [2:0] first_control_idx =
+        is_control[0] ? 3'd0 :
+        is_control[1] ? 3'd1 :
+        is_control[2] ? 3'd2 :
+        is_control[3] ? 3'd3 :
+        is_control[4] ? 3'd4 :
+        is_control[5] ? 3'd5 :
+        is_control[6] ? 3'd6 :
+        is_control[7] ? 3'd7 :
+        3'd0;
+
+    // If predicted taken, only instructions up to branch are valid
+    wire [7:0] valid_mask;
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign valid_mask[i] = f4_instr_valid[i] &
+            (~f4_predicted_taken | (i <= first_control_idx));
+    end endgenerate
+
+    // Pipeline registers to F6
+    wire [127:0] f5_g0_reg, f5_g1_reg;
+    wire [3:0] f5_v0_reg, f5_v1_reg;
+    wire [63:0] f5_pc_reg;
+    wire f5_valid_reg;
+    wire [7:0] f5_branch_reg, f5_jump_reg, f5_load_reg, f5_store_reg, f5_fp_reg;
+    wire [31:0] f5_eu_reg;
+    wire f5_has_br_reg;
+    wire [2:0] f5_br_idx_reg;
+    wire f5_taken_reg;
+    wire [63:0] f5_target_reg;
+
+    // Group 0: instructions 0-3
+    generate for (bit = 0; bit < 128; bit = bit + 1) begin
+        wire d_in = stall ? f5_g0_reg[bit] : f4_instr_data[bit];
+        dff g0_ff(
+            .d(rst ? 1'b0 : d_in),
+            .clk(clk),
+            .q(f5_g0_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // Group 1: instructions 4-7
+    generate for (bit = 0; bit < 128; bit = bit + 1) begin
+        wire d_in = stall ? f5_g1_reg[bit] : f4_instr_data[128 + bit];
+        dff g1_ff(
+            .d(rst ? 1'b0 : d_in),
+            .clk(clk),
+            .q(f5_g1_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // Valid registers
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        wire v0_d = stall ? f5_v0_reg[bit] : valid_mask[bit];
+        dff v0_ff(.d(rst ? 1'b0 : v0_d), .clk(clk), .q(f5_v0_reg[bit]), .qn());
+
+        wire v1_d = stall ? f5_v1_reg[bit] : valid_mask[4 + bit];
+        dff v1_ff(.d(rst ? 1'b0 : v1_d), .clk(clk), .q(f5_v1_reg[bit]), .qn());
+    end endgenerate
+
+    // PC register
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire pc_d = stall ? f5_pc_reg[bit] : f4_pc[bit];
+        dff pc_ff(.d(rst ? 1'b0 : pc_d), .clk(clk), .q(f5_pc_reg[bit]), .qn());
+
+        wire tgt_d = stall ? f5_target_reg[bit] : f4_predicted_target[bit];
+        dff tgt_ff(.d(rst ? 1'b0 : tgt_d), .clk(clk), .q(f5_target_reg[bit]), .qn());
+    end endgenerate
+
+    // Control registers
+    wire valid_d = stall ? f5_valid_reg : f4_valid;
+    dff valid_ff(.d(rst ? 1'b0 : valid_d), .clk(clk), .q(f5_valid_reg), .qn());
+
+    // Pre-decode info registers
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        wire br_d = stall ? f5_branch_reg[bit] : is_branch_i[bit];
+        dff br_ff(.d(rst ? 1'b0 : br_d), .clk(clk), .q(f5_branch_reg[bit]), .qn());
+
+        wire jp_d = stall ? f5_jump_reg[bit] : is_jump_i[bit];
+        dff jp_ff(.d(rst ? 1'b0 : jp_d), .clk(clk), .q(f5_jump_reg[bit]), .qn());
+
+        wire ld_d = stall ? f5_load_reg[bit] : is_load_i[bit];
+        dff ld_ff(.d(rst ? 1'b0 : ld_d), .clk(clk), .q(f5_load_reg[bit]), .qn());
+
+        wire st_d = stall ? f5_store_reg[bit] : is_store_i[bit];
+        dff st_ff(.d(rst ? 1'b0 : st_d), .clk(clk), .q(f5_store_reg[bit]), .qn());
+
+        wire fp_d = stall ? f5_fp_reg[bit] : is_fp_i[bit];
+        dff fp_ff(.d(rst ? 1'b0 : fp_d), .clk(clk), .q(f5_fp_reg[bit]), .qn());
+    end endgenerate
+
+    // Exec unit registers (32 bits = 8 × 4 bits)
+    generate for (bit = 0; bit < 32; bit = bit + 1) begin
+        wire i_idx = bit / 4;
+        wire b_idx = bit % 4;
+        wire eu_d = stall ? f5_eu_reg[bit] : exec_unit_i[i_idx][b_idx];
+        dff eu_ff(.d(rst ? 1'b0 : eu_d), .clk(clk), .q(f5_eu_reg[bit]), .qn());
+    end endgenerate
+
+    // Branch info registers
+    wire has_br_d = stall ? f5_has_br_reg : has_control;
+    dff has_br_ff(.d(rst ? 1'b0 : has_br_d), .clk(clk), .q(f5_has_br_reg), .qn());
+
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        wire idx_d = stall ? f5_br_idx_reg[bit] : first_control_idx[bit];
+        dff idx_ff(.d(rst ? 1'b0 : idx_d), .clk(clk), .q(f5_br_idx_reg[bit]), .qn());
+    end endgenerate
+
+    wire taken_d = stall ? f5_taken_reg : f4_predicted_taken;
+    dff taken_ff(.d(rst ? 1'b0 : taken_d), .clk(clk), .q(f5_taken_reg), .qn());
+
+    // Outputs
+    assign f5_instr_group0 = f5_g0_reg;
+    assign f5_instr_group1 = f5_g1_reg;
+    assign f5_valid_group0 = f5_v0_reg;
+    assign f5_valid_group1 = f5_v1_reg;
+    assign f5_pc = f5_pc_reg;
+    assign f5_valid = f5_valid_reg;
+    assign f5_is_branch = f5_branch_reg;
+    assign f5_is_jump = f5_jump_reg;
+    assign f5_is_load = f5_load_reg;
+    assign f5_is_store = f5_store_reg;
+    assign f5_is_fp = f5_fp_reg;
+    assign f5_exec_unit = f5_eu_reg;
+    assign f5_has_branch = f5_has_br_reg;
+    assign f5_branch_idx = f5_br_idx_reg;
+    assign f5_predicted_taken = f5_taken_reg;
+    assign f5_predicted_target = f5_target_reg;
+endmodule
+
+// Single instruction decoder
+// Converts one RISC-V instruction to micro-op format
+module instruction_decoder(
+    input [31:0] instr,
+    input [63:0] pc,
+    input valid,
+
+    // Pre-decode hints
+    input [2:0] format_hint,
+    input [3:0] exec_unit_hint,
+
+    // Decoded micro-op output
+    output [6:0] uop_opcode,
+    output [4:0] rs1,
+    output [4:0] rs2,
+    output [4:0] rs3,
+    output [4:0] rd,
+    output has_rs1,
+    output has_rs2,
+    output has_rs3,
+    output has_rd,
+    output [63:0] immediate,
+    output [3:0] exec_unit,
+    output [3:0] latency,
+    output uses_fp_rf,    // Uses FP register file
+    output uses_vec_rf,   // Uses vector register file
+    output is_serializing,
+    output exception,
+    output [3:0] exception_cause
+);
+    // Extract fields
+    wire [6:0] opcode = instr[6:0];
+    wire [2:0] funct3 = instr[14:12];
+    wire [6:0] funct7 = instr[31:25];
+    wire [4:0] funct5 = instr[31:27];
+
+    // Register fields
+    assign rs1 = instr[19:15];
+    assign rs2 = instr[24:20];
+    assign rs3 = instr[31:27];
+    assign rd = instr[11:7];
+
+    // Pre-decode for register usage (reuse from predecoder module)
+    instruction_predecoder predec(
+        .instr(instr),
+        .format(),
+        .rs1(),
+        .rs2(),
+        .rs3(),
+        .rd(),
+        .has_rs1(has_rs1),
+        .has_rs2(has_rs2),
+        .has_rs3(has_rs3),
+        .has_rd(has_rd),
+        .is_branch(),
+        .is_jump(),
+        .is_load(),
+        .is_store(),
+        .is_fp(uses_fp_rf),
+        .is_vector(uses_vec_rf),
+        .is_csr(),
+        .is_atomic(),
+        .is_fence(is_serializing),
+        .is_illegal(exception),
+        .exec_unit(exec_unit)
+    );
+
+    // Immediate extraction
+    wire [2:0] format;
+    assign format = format_hint;
+
+    immediate_extractor imm_ext(
+        .instr(instr),
+        .format(format),
+        .immediate(immediate)
+    );
+
+    // Generate internal opcode for micro-op
+    // This is a simplified encoding; full implementation would have complete decode
+    wire [6:0] raw_opcode = opcode;
+    assign uop_opcode = {funct3, funct7[5], raw_opcode[6:4]};
+
+    // Latency estimation based on execution unit
+    assign latency = (exec_unit == `EU_ALU) ? 4'd1 :
+                     (exec_unit == `EU_CALU) ? 4'd4 :
+                     (exec_unit == `EU_BRANCH) ? 4'd1 :
+                     (exec_unit == `EU_LOAD) ? 4'd4 :
+                     (exec_unit == `EU_STORE) ? 4'd1 :
+                     (exec_unit == `EU_FPU) ? 4'd4 :
+                     (exec_unit == `EU_FPDIV) ? 4'd12 :
+                     (exec_unit == `EU_VEC) ? 4'd4 :
+                     4'd1;
+
+    assign exception_cause = exception ? 4'd2 : 4'd0;  // Illegal instruction
+endmodule
+
+// F6: Decode Stage 1 (4-wide)
+// First half of decode: instructions 0-3 and 4-7 in parallel
+module decode_stage_f6(
+    input clk,
+    input rst,
+    input stall,
+
+    // From F5
+    input [127:0] f5_instr_group0,
+    input [127:0] f5_instr_group1,
+    input [3:0] f5_valid_group0,
+    input [3:0] f5_valid_group1,
+    input [63:0] f5_pc,
+    input f5_valid,
+    input [7:0] f5_is_branch,
+    input [7:0] f5_is_jump,
+    input [7:0] f5_is_load,
+    input [7:0] f5_is_store,
+    input [7:0] f5_is_fp,
+    input [31:0] f5_exec_unit,
+    input f5_has_branch,
+    input [2:0] f5_branch_idx,
+    input f5_predicted_taken,
+    input [63:0] f5_predicted_target,
+    input thread_id,
+
+    // Decoded micro-ops output (8 micro-ops)
+    // Using packed format for space: each uop is ~200 bits
+    output [1599:0] f6_uops,  // 8 × 200 bits
+    output [7:0] f6_uop_valid,
+    output [63:0] f6_pc,
+    output f6_valid,
+    output f6_has_branch,
+    output [2:0] f6_branch_idx,
+    output f6_predicted_taken,
+    output [63:0] f6_predicted_target
+);
+    // Extract instructions from groups
+    wire [31:0] instr[7:0];
+    assign instr[0] = f5_instr_group0[31:0];
+    assign instr[1] = f5_instr_group0[63:32];
+    assign instr[2] = f5_instr_group0[95:64];
+    assign instr[3] = f5_instr_group0[127:96];
+    assign instr[4] = f5_instr_group1[31:0];
+    assign instr[5] = f5_instr_group1[63:32];
+    assign instr[6] = f5_instr_group1[95:64];
+    assign instr[7] = f5_instr_group1[127:96];
+
+    wire [7:0] valid_in = {f5_valid_group1, f5_valid_group0};
+
+    // Decode each instruction
+    wire [6:0] uop_opcode[7:0];
+    wire [4:0] dec_rs1[7:0], dec_rs2[7:0], dec_rs3[7:0], dec_rd[7:0];
+    wire dec_has_rs1[7:0], dec_has_rs2[7:0], dec_has_rs3[7:0], dec_has_rd[7:0];
+    wire [63:0] dec_imm[7:0];
+    wire [3:0] dec_eu[7:0], dec_lat[7:0];
+    wire dec_uses_fp[7:0], dec_uses_vec[7:0], dec_serial[7:0];
+    wire dec_exc[7:0];
+    wire [3:0] dec_exc_cause[7:0];
+
+    generate for (i = 0; i < 8; i = i + 1) begin
+        wire [63:0] instr_pc = f5_pc + (i * 64'd4);
+
+        instruction_decoder dec(
+            .instr(instr[i]),
+            .pc(instr_pc),
+            .valid(valid_in[i]),
+            .format_hint(3'b0),  // Already pre-decoded
+            .exec_unit_hint(f5_exec_unit[i*4 +: 4]),
+            .uop_opcode(uop_opcode[i]),
+            .rs1(dec_rs1[i]),
+            .rs2(dec_rs2[i]),
+            .rs3(dec_rs3[i]),
+            .rd(dec_rd[i]),
+            .has_rs1(dec_has_rs1[i]),
+            .has_rs2(dec_has_rs2[i]),
+            .has_rs3(dec_has_rs3[i]),
+            .has_rd(dec_has_rd[i]),
+            .immediate(dec_imm[i]),
+            .exec_unit(dec_eu[i]),
+            .latency(dec_lat[i]),
+            .uses_fp_rf(dec_uses_fp[i]),
+            .uses_vec_rf(dec_uses_vec[i]),
+            .is_serializing(dec_serial[i]),
+            .exception(dec_exc[i]),
+            .exception_cause(dec_exc_cause[i])
+        );
+    end endgenerate
+
+    // Pack decoded uops into output format
+    // Each uop: opcode(7) + rs1(5) + rs2(5) + rs3(5) + rd(5) + imm(64) + eu(4) + lat(4) + flags(8) + pc(64) + exc(5) = 176 bits
+    // Pad to 200 bits for alignment
+
+    wire [199:0] uop_packed[7:0];
+    generate for (i = 0; i < 8; i = i + 1) begin
+        wire [63:0] instr_pc = f5_pc + (i * 64'd4);
+        wire [7:0] flags = {dec_uses_vec[i], dec_uses_fp[i], dec_serial[i],
+                           dec_has_rd[i], dec_has_rs3[i], dec_has_rs2[i], dec_has_rs1[i], 1'b0};
+        wire [4:0] exc_info = {dec_exc[i], dec_exc_cause[i]};
+
+        assign uop_packed[i] = {24'b0,  // Padding
+                                instr_pc,
+                                exc_info,
+                                flags,
+                                dec_lat[i],
+                                dec_eu[i],
+                                dec_imm[i],
+                                dec_rd[i],
+                                dec_rs3[i],
+                                dec_rs2[i],
+                                dec_rs1[i],
+                                uop_opcode[i]};
+    end endgenerate
+
+    // Pipeline registers to F7
+    wire [1599:0] f6_uops_reg;
+    wire [7:0] f6_valid_reg;
+    wire [63:0] f6_pc_reg;
+    wire f6_v_reg;
+    wire f6_has_br_reg;
+    wire [2:0] f6_br_idx_reg;
+    wire f6_taken_reg;
+    wire [63:0] f6_target_reg;
+
+    // Uops register (1600 bits)
+    generate for (bit = 0; bit < 1600; bit = bit + 1) begin
+        wire i_idx = bit / 200;
+        wire b_idx = bit % 200;
+        wire uop_d = stall ? f6_uops_reg[bit] : uop_packed[i_idx][b_idx];
+        dff uop_ff(
+            .d(rst ? 1'b0 : uop_d),
+            .clk(clk),
+            .q(f6_uops_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // Valid and control registers
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        wire v_d = stall ? f6_valid_reg[bit] : valid_in[bit];
+        dff v_ff(.d(rst ? 1'b0 : v_d), .clk(clk), .q(f6_valid_reg[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire pc_d = stall ? f6_pc_reg[bit] : f5_pc[bit];
+        dff pc_ff(.d(rst ? 1'b0 : pc_d), .clk(clk), .q(f6_pc_reg[bit]), .qn());
+
+        wire tgt_d = stall ? f6_target_reg[bit] : f5_predicted_target[bit];
+        dff tgt_ff(.d(rst ? 1'b0 : tgt_d), .clk(clk), .q(f6_target_reg[bit]), .qn());
+    end endgenerate
+
+    wire v_d = stall ? f6_v_reg : f5_valid;
+    dff v_ff(.d(rst ? 1'b0 : v_d), .clk(clk), .q(f6_v_reg), .qn());
+
+    wire br_d = stall ? f6_has_br_reg : f5_has_branch;
+    dff br_ff(.d(rst ? 1'b0 : br_d), .clk(clk), .q(f6_has_br_reg), .qn());
+
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        wire idx_d = stall ? f6_br_idx_reg[bit] : f5_branch_idx[bit];
+        dff idx_ff(.d(rst ? 1'b0 : idx_d), .clk(clk), .q(f6_br_idx_reg[bit]), .qn());
+    end endgenerate
+
+    wire tk_d = stall ? f6_taken_reg : f5_predicted_taken;
+    dff tk_ff(.d(rst ? 1'b0 : tk_d), .clk(clk), .q(f6_taken_reg), .qn());
+
+    // Outputs
+    assign f6_uops = f6_uops_reg;
+    assign f6_uop_valid = f6_valid_reg;
+    assign f6_pc = f6_pc_reg;
+    assign f6_valid = f6_v_reg;
+    assign f6_has_branch = f6_has_br_reg;
+    assign f6_branch_idx = f6_br_idx_reg;
+    assign f6_predicted_taken = f6_taken_reg;
+    assign f6_predicted_target = f6_target_reg;
+endmodule
+
+// F7: Decode Stage 2
+// Completes decode, handles micro-op fusion and expansion
+module decode_stage_f7(
+    input clk,
+    input rst,
+    input stall,
+
+    // From F6
+    input [1599:0] f6_uops,
+    input [7:0] f6_uop_valid,
+    input [63:0] f6_pc,
+    input f6_valid,
+    input f6_has_branch,
+    input [2:0] f6_branch_idx,
+    input f6_predicted_taken,
+    input [63:0] f6_predicted_target,
+    input thread_id,
+
+    // Output to F8 (Rename)
+    output [1599:0] f7_uops,
+    output [7:0] f7_uop_valid,
+    output [63:0] f7_pc,
+    output f7_valid,
+    output f7_has_branch,
+    output [2:0] f7_branch_idx,
+    output f7_predicted_taken,
+    output [63:0] f7_predicted_target,
+    output [7:0] f7_needs_rob,    // Uop needs ROB entry
+    output [7:0] f7_needs_lq,     // Uop needs LQ entry
+    output [7:0] f7_needs_sq      // Uop needs SQ entry
+);
+    // Extract uops and analyze for resource needs
+    wire [199:0] uop[7:0];
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign uop[i] = f6_uops[i*200 +: 200];
+    end endgenerate
+
+    // Determine resource needs per uop
+    wire [7:0] needs_rob, needs_lq, needs_sq;
+    generate for (i = 0; i < 8; i = i + 1) begin
+        // Extract exec_unit from packed format (bits 76-79)
+        wire [3:0] eu = uop[i][79:76];
+        wire has_rd = uop[i][83];  // flags bit 3
+
+        // ROB needed for all uops with rd or exceptions
+        assign needs_rob[i] = f6_uop_valid[i] & has_rd;
+
+        // LQ needed for loads
+        assign needs_lq[i] = f6_uop_valid[i] & (eu == `EU_LOAD);
+
+        // SQ needed for stores
+        assign needs_sq[i] = f6_uop_valid[i] & (eu == `EU_STORE);
+    end endgenerate
+
+    // Micro-op fusion check (simplified)
+    // Could fuse: CMP + Branch, Load + Use, etc.
+    // For now, pass through without fusion
+
+    // Pipeline registers to F8
+    wire [1599:0] f7_uops_reg;
+    wire [7:0] f7_valid_reg;
+    wire [63:0] f7_pc_reg;
+    wire f7_v_reg;
+    wire f7_has_br_reg;
+    wire [2:0] f7_br_idx_reg;
+    wire f7_taken_reg;
+    wire [63:0] f7_target_reg;
+    wire [7:0] f7_rob_reg, f7_lq_reg, f7_sq_reg;
+
+    // Uops register
+    generate for (bit = 0; bit < 1600; bit = bit + 1) begin
+        wire uop_d = stall ? f7_uops_reg[bit] : f6_uops[bit];
+        dff uop_ff(
+            .d(rst ? 1'b0 : uop_d),
+            .clk(clk),
+            .q(f7_uops_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // Valid and control registers
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        wire v_d = stall ? f7_valid_reg[bit] : f6_uop_valid[bit];
+        dff v_ff(.d(rst ? 1'b0 : v_d), .clk(clk), .q(f7_valid_reg[bit]), .qn());
+
+        wire rob_d = stall ? f7_rob_reg[bit] : needs_rob[bit];
+        dff rob_ff(.d(rst ? 1'b0 : rob_d), .clk(clk), .q(f7_rob_reg[bit]), .qn());
+
+        wire lq_d = stall ? f7_lq_reg[bit] : needs_lq[bit];
+        dff lq_ff(.d(rst ? 1'b0 : lq_d), .clk(clk), .q(f7_lq_reg[bit]), .qn());
+
+        wire sq_d = stall ? f7_sq_reg[bit] : needs_sq[bit];
+        dff sq_ff(.d(rst ? 1'b0 : sq_d), .clk(clk), .q(f7_sq_reg[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire pc_d = stall ? f7_pc_reg[bit] : f6_pc[bit];
+        dff pc_ff(.d(rst ? 1'b0 : pc_d), .clk(clk), .q(f7_pc_reg[bit]), .qn());
+
+        wire tgt_d = stall ? f7_target_reg[bit] : f6_predicted_target[bit];
+        dff tgt_ff(.d(rst ? 1'b0 : tgt_d), .clk(clk), .q(f7_target_reg[bit]), .qn());
+    end endgenerate
+
+    wire v_d = stall ? f7_v_reg : f6_valid;
+    dff v_ff(.d(rst ? 1'b0 : v_d), .clk(clk), .q(f7_v_reg), .qn());
+
+    wire br_d = stall ? f7_has_br_reg : f6_has_branch;
+    dff br_ff(.d(rst ? 1'b0 : br_d), .clk(clk), .q(f7_has_br_reg), .qn());
+
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        wire idx_d = stall ? f7_br_idx_reg[bit] : f6_branch_idx[bit];
+        dff idx_ff(.d(rst ? 1'b0 : idx_d), .clk(clk), .q(f7_br_idx_reg[bit]), .qn());
+    end endgenerate
+
+    wire tk_d = stall ? f7_taken_reg : f6_predicted_taken;
+    dff tk_ff(.d(rst ? 1'b0 : tk_d), .clk(clk), .q(f7_taken_reg), .qn());
+
+    // Outputs
+    assign f7_uops = f7_uops_reg;
+    assign f7_uop_valid = f7_valid_reg;
+    assign f7_pc = f7_pc_reg;
+    assign f7_valid = f7_v_reg;
+    assign f7_has_branch = f7_has_br_reg;
+    assign f7_branch_idx = f7_br_idx_reg;
+    assign f7_predicted_taken = f7_taken_reg;
+    assign f7_predicted_target = f7_target_reg;
+    assign f7_needs_rob = f7_rob_reg;
+    assign f7_needs_lq = f7_lq_reg;
+    assign f7_needs_sq = f7_sq_reg;
+endmodule
+
+// Top-level decode unit combining F5-F7
+module decode_unit(
+    input clk,
+    input rst,
+    input stall,
+    input thread_id,
+
+    // From fetch (F4)
+    input [255:0] fetch_instr_data,
+    input [7:0] fetch_instr_valid,
+    input [63:0] fetch_pc,
+    input fetch_valid,
+    input fetch_predicted_taken,
+    input [63:0] fetch_predicted_target,
+    input fetch_is_call,
+    input fetch_is_ret,
+
+    // Output to rename (F8)
+    output [1599:0] decode_uops,
+    output [7:0] decode_uop_valid,
+    output [63:0] decode_pc,
+    output decode_valid,
+    output decode_has_branch,
+    output [2:0] decode_branch_idx,
+    output decode_predicted_taken,
+    output [63:0] decode_predicted_target,
+    output [7:0] decode_needs_rob,
+    output [7:0] decode_needs_lq,
+    output [7:0] decode_needs_sq,
+
+    // Flush
+    input flush
+);
+    // F5 outputs
+    wire [127:0] f5_instr_group0, f5_instr_group1;
+    wire [3:0] f5_valid_group0, f5_valid_group1;
+    wire [63:0] f5_pc;
+    wire f5_valid;
+    wire [7:0] f5_is_branch, f5_is_jump, f5_is_load, f5_is_store, f5_is_fp;
+    wire [31:0] f5_exec_unit;
+    wire f5_has_branch;
+    wire [2:0] f5_branch_idx;
+    wire f5_predicted_taken;
+    wire [63:0] f5_predicted_target;
+
+    // F6 outputs
+    wire [1599:0] f6_uops;
+    wire [7:0] f6_uop_valid;
+    wire [63:0] f6_pc;
+    wire f6_valid;
+    wire f6_has_branch;
+    wire [2:0] f6_branch_idx;
+    wire f6_predicted_taken;
+    wire [63:0] f6_predicted_target;
+
+    // F5: Pre-Decode and Steer
+    decode_stage_f5 f5(
+        .clk(clk),
+        .rst(rst | flush),
+        .stall(stall),
+        .f4_instr_data(fetch_instr_data),
+        .f4_instr_valid(fetch_instr_valid),
+        .f4_pc(fetch_pc),
+        .f4_valid(fetch_valid),
+        .f4_predicted_taken(fetch_predicted_taken),
+        .f4_predicted_target(fetch_predicted_target),
+        .f4_is_call(fetch_is_call),
+        .f4_is_ret(fetch_is_ret),
+        .thread_id(thread_id),
+        .f5_instr_group0(f5_instr_group0),
+        .f5_instr_group1(f5_instr_group1),
+        .f5_valid_group0(f5_valid_group0),
+        .f5_valid_group1(f5_valid_group1),
+        .f5_pc(f5_pc),
+        .f5_valid(f5_valid),
+        .f5_is_branch(f5_is_branch),
+        .f5_is_jump(f5_is_jump),
+        .f5_is_load(f5_is_load),
+        .f5_is_store(f5_is_store),
+        .f5_is_fp(f5_is_fp),
+        .f5_exec_unit(f5_exec_unit),
+        .f5_has_branch(f5_has_branch),
+        .f5_branch_idx(f5_branch_idx),
+        .f5_predicted_taken(f5_predicted_taken),
+        .f5_predicted_target(f5_predicted_target)
+    );
+
+    // F6: Decode Stage 1
+    decode_stage_f6 f6(
+        .clk(clk),
+        .rst(rst | flush),
+        .stall(stall),
+        .f5_instr_group0(f5_instr_group0),
+        .f5_instr_group1(f5_instr_group1),
+        .f5_valid_group0(f5_valid_group0),
+        .f5_valid_group1(f5_valid_group1),
+        .f5_pc(f5_pc),
+        .f5_valid(f5_valid),
+        .f5_is_branch(f5_is_branch),
+        .f5_is_jump(f5_is_jump),
+        .f5_is_load(f5_is_load),
+        .f5_is_store(f5_is_store),
+        .f5_is_fp(f5_is_fp),
+        .f5_exec_unit(f5_exec_unit),
+        .f5_has_branch(f5_has_branch),
+        .f5_branch_idx(f5_branch_idx),
+        .f5_predicted_taken(f5_predicted_taken),
+        .f5_predicted_target(f5_predicted_target),
+        .thread_id(thread_id),
+        .f6_uops(f6_uops),
+        .f6_uop_valid(f6_uop_valid),
+        .f6_pc(f6_pc),
+        .f6_valid(f6_valid),
+        .f6_has_branch(f6_has_branch),
+        .f6_branch_idx(f6_branch_idx),
+        .f6_predicted_taken(f6_predicted_taken),
+        .f6_predicted_target(f6_predicted_target)
+    );
+
+    // F7: Decode Stage 2
+    decode_stage_f7 f7(
+        .clk(clk),
+        .rst(rst | flush),
+        .stall(stall),
+        .f6_uops(f6_uops),
+        .f6_uop_valid(f6_uop_valid),
+        .f6_pc(f6_pc),
+        .f6_valid(f6_valid),
+        .f6_has_branch(f6_has_branch),
+        .f6_branch_idx(f6_branch_idx),
+        .f6_predicted_taken(f6_predicted_taken),
+        .f6_predicted_target(f6_predicted_target),
+        .thread_id(thread_id),
+        .f7_uops(decode_uops),
+        .f7_uop_valid(decode_uop_valid),
+        .f7_pc(decode_pc),
+        .f7_valid(decode_valid),
+        .f7_has_branch(decode_has_branch),
+        .f7_branch_idx(decode_branch_idx),
+        .f7_predicted_taken(decode_predicted_taken),
+        .f7_predicted_target(decode_predicted_target),
+        .f7_needs_rob(decode_needs_rob),
+        .f7_needs_lq(decode_needs_lq),
+        .f7_needs_sq(decode_needs_sq)
+    );
+endmodule

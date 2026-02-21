@@ -1,0 +1,216 @@
+// ABOUTME: Hardware prefetcher stride predictor per spec Section 5.5.
+// ABOUTME: Detects strided access patterns, 64-entry stride table, ~20K gates.
+
+// Single stride table entry
+module stride_table_entry(
+    input clk,
+    input rst,
+
+    output valid,
+    output [63:0] pc,           // Instruction PC that caused the access
+    output [63:0] last_addr,    // Last accessed address
+    output [15:0] stride,       // Detected stride (signed)
+    output [2:0] state,         // 000=Init, 001=Transient, 010=Steady, 011=NoPredict
+    output [2:0] confidence,
+
+    input train_valid,
+    input [63:0] train_pc,
+    input [63:0] train_addr,
+
+    output pc_match,
+    output [63:0] predicted_addr,
+    output predict_valid,
+
+    input allocate,
+    input [63:0] alloc_pc,
+    input [63:0] alloc_addr,
+    input deallocate
+);
+    wire valid_reg;
+    wire next_valid = deallocate ? 1'b0 : (allocate | valid_reg);
+    dff v_ff(.d(next_valid), .clk(clk), .q(valid_reg), .qn());
+    assign valid = valid_reg;
+
+    // PC register
+    wire [63:0] pc_reg;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d = allocate ? alloc_pc[bit] : pc_reg[bit];
+        dff pc_ff(.d(d), .clk(clk), .q(pc_reg[bit]), .qn());
+    end endgenerate
+    assign pc = pc_reg;
+
+    // PC matching
+    assign pc_match = valid_reg & (pc_reg == train_pc);
+
+    // Last address
+    wire [63:0] last_addr_reg;
+    wire [63:0] next_last_addr = allocate ? alloc_addr :
+                                (train_valid & pc_match) ? train_addr :
+                                last_addr_reg;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        dff la_ff(.d(next_last_addr[bit]), .clk(clk), .q(last_addr_reg[bit]), .qn());
+    end endgenerate
+    assign last_addr = last_addr_reg;
+
+    // Current stride calculation
+    wire [63:0] new_stride_raw = train_addr - last_addr_reg;
+    wire [15:0] new_stride = new_stride_raw[15:0];  // Truncate to 16 bits
+
+    // Stride register
+    wire [15:0] stride_reg;
+    wire stride_matches = (new_stride == stride_reg);
+    wire [15:0] next_stride = allocate ? 16'd0 :
+                             (train_valid & pc_match) ? new_stride :
+                             stride_reg;
+    generate for (bit = 0; bit < 16; bit = bit + 1) begin
+        dff st_ff(.d(next_stride[bit]), .clk(clk), .q(stride_reg[bit]), .qn());
+    end endgenerate
+    assign stride = stride_reg;
+
+    // State machine: Init -> Transient -> Steady (or NoPredict)
+    wire [2:0] state_reg;
+    wire [2:0] next_state;
+    wire state_init = (state_reg == 3'b000);
+    wire state_transient = (state_reg == 3'b001);
+    wire state_steady = (state_reg == 3'b010);
+    wire state_nopredict = (state_reg == 3'b011);
+
+    assign next_state = allocate ? 3'b000 :
+                       (train_valid & pc_match & state_init) ? 3'b001 :
+                       (train_valid & pc_match & state_transient & stride_matches) ? 3'b010 :
+                       (train_valid & pc_match & state_transient & ~stride_matches) ? 3'b011 :
+                       (train_valid & pc_match & state_steady & ~stride_matches) ? 3'b001 :
+                       (train_valid & pc_match & state_nopredict) ? 3'b001 :
+                       state_reg;
+
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff state_ff(.d(next_state[bit]), .clk(clk), .q(state_reg[bit]), .qn());
+    end endgenerate
+    assign state = state_reg;
+
+    // Confidence counter (saturating)
+    wire [2:0] confidence_reg;
+    wire conf_up = train_valid & pc_match & state_steady & stride_matches;
+    wire conf_down = train_valid & pc_match & state_steady & ~stride_matches;
+    wire [2:0] next_confidence = allocate ? 3'd0 :
+                                conf_up & (confidence_reg < 3'd7) ? (confidence_reg + 3'd1) :
+                                conf_down & (confidence_reg > 3'd0) ? (confidence_reg - 3'd1) :
+                                (train_valid & pc_match & state_transient & stride_matches) ? 3'd1 :
+                                confidence_reg;
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff conf_ff(.d(next_confidence[bit]), .clk(clk), .q(confidence_reg[bit]), .qn());
+    end endgenerate
+    assign confidence = confidence_reg;
+
+    // Prediction output
+    assign predicted_addr = last_addr_reg + {{48{stride_reg[15]}}, stride_reg};  // Sign-extend stride
+    assign predict_valid = state_steady & (confidence_reg >= 3'd2);
+endmodule
+
+// Stride table (64 entries, indexed by PC hash)
+module stride_table(
+    input clk,
+    input rst,
+
+    // Training interface
+    input train_valid,
+    input [63:0] train_pc,
+    input [63:0] train_addr,
+
+    // Prediction output
+    output predict_valid,
+    output [63:0] predict_addr,
+    output [63:0] predict_pc
+);
+    wire [63:0] valid_bits;
+    wire [63:0] pcs[63:0];
+    wire [63:0] last_addrs[63:0];
+    wire [15:0] strides[63:0];
+    wire [2:0] states[63:0];
+    wire [2:0] confidences[63:0];
+    wire [63:0] pc_matches;
+    wire [63:0] predicted_addrs[63:0];
+    wire [63:0] predict_valids;
+
+    // PC hash for indexing (simple XOR fold)
+    wire [5:0] pc_index = train_pc[5:0] ^ train_pc[11:6] ^ train_pc[17:12];
+
+    // Check for existing entry with matching PC
+    generate for (i = 0; i < 64; i = i + 1) begin
+        wire match;
+        wire pred_valid;
+        wire [63:0] pred_addr;
+
+        stride_table_entry entry(
+            .clk(clk),
+            .rst(rst),
+            .valid(valid_bits[i]),
+            .pc(pcs[i]),
+            .last_addr(last_addrs[i]),
+            .stride(strides[i]),
+            .state(states[i]),
+            .confidence(confidences[i]),
+            .train_valid(train_valid & ((pc_index == i) | pc_matches[i])),
+            .train_pc(train_pc),
+            .train_addr(train_addr),
+            .pc_match(match),
+            .predicted_addr(pred_addr),
+            .predict_valid(pred_valid),
+            .allocate(alloc_entry[i]),
+            .alloc_pc(train_pc),
+            .alloc_addr(train_addr),
+            .deallocate(1'b0)
+        );
+
+        assign pc_matches[i] = match;
+        assign predicted_addrs[i] = pred_addr;
+        assign predict_valids[i] = pred_valid & match;
+    end endgenerate
+
+    // Find matching entry
+    wire has_match = |pc_matches;
+    wire [5:0] match_idx = pc_matches[0] ? 6'd0 : pc_matches[1] ? 6'd1 :
+                          pc_matches[2] ? 6'd2 : pc_matches[3] ? 6'd3 :
+                          pc_matches[4] ? 6'd4 : pc_matches[5] ? 6'd5 :
+                          pc_matches[6] ? 6'd6 : pc_matches[7] ? 6'd7 :
+                          pc_matches[8] ? 6'd8 : pc_matches[9] ? 6'd9 :
+                          pc_matches[10] ? 6'd10 : pc_matches[11] ? 6'd11 :
+                          pc_matches[12] ? 6'd12 : pc_matches[13] ? 6'd13 :
+                          pc_matches[14] ? 6'd14 : pc_matches[15] ? 6'd15 :
+                          pc_matches[16] ? 6'd16 : pc_matches[17] ? 6'd17 :
+                          pc_matches[18] ? 6'd18 : pc_matches[19] ? 6'd19 :
+                          pc_matches[20] ? 6'd20 : pc_matches[21] ? 6'd21 :
+                          pc_matches[22] ? 6'd22 : pc_matches[23] ? 6'd23 :
+                          pc_matches[24] ? 6'd24 : pc_matches[25] ? 6'd25 :
+                          pc_matches[26] ? 6'd26 : pc_matches[27] ? 6'd27 :
+                          pc_matches[28] ? 6'd28 : pc_matches[29] ? 6'd29 :
+                          pc_matches[30] ? 6'd30 : pc_matches[31] ? 6'd31 :
+                          pc_matches[32] ? 6'd32 : pc_matches[33] ? 6'd33 :
+                          pc_matches[34] ? 6'd34 : pc_matches[35] ? 6'd35 :
+                          pc_matches[36] ? 6'd36 : pc_matches[37] ? 6'd37 :
+                          pc_matches[38] ? 6'd38 : pc_matches[39] ? 6'd39 :
+                          pc_matches[40] ? 6'd40 : pc_matches[41] ? 6'd41 :
+                          pc_matches[42] ? 6'd42 : pc_matches[43] ? 6'd43 :
+                          pc_matches[44] ? 6'd44 : pc_matches[45] ? 6'd45 :
+                          pc_matches[46] ? 6'd46 : pc_matches[47] ? 6'd47 :
+                          pc_matches[48] ? 6'd48 : pc_matches[49] ? 6'd49 :
+                          pc_matches[50] ? 6'd50 : pc_matches[51] ? 6'd51 :
+                          pc_matches[52] ? 6'd52 : pc_matches[53] ? 6'd53 :
+                          pc_matches[54] ? 6'd54 : pc_matches[55] ? 6'd55 :
+                          pc_matches[56] ? 6'd56 : pc_matches[57] ? 6'd57 :
+                          pc_matches[58] ? 6'd58 : pc_matches[59] ? 6'd59 :
+                          pc_matches[60] ? 6'd60 : pc_matches[61] ? 6'd61 :
+                          pc_matches[62] ? 6'd62 : 6'd63;
+
+    // Allocate new entry if no match
+    wire do_alloc = train_valid & ~has_match;
+    wire [63:0] alloc_entry;
+    generate for (i = 0; i < 64; i = i + 1) begin
+        assign alloc_entry[i] = do_alloc & (pc_index == i);
+    end endgenerate
+
+    // Prediction output
+    assign predict_valid = train_valid & has_match & predict_valids[match_idx];
+    assign predict_addr = predicted_addrs[match_idx];
+    assign predict_pc = pcs[match_idx];
+endmodule

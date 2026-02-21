@@ -1,0 +1,379 @@
+// ABOUTME: Memory hierarchy integration - caches, TLBs, prefetcher, DRAM controller.
+// ABOUTME: Connects L1I/L1D through L2/L3 to memory controller with prefetching.
+
+module memory_hierarchy(
+    input clk,
+    input rst,
+
+    // =========================================================================
+    // L1I-Cache Interface (from fetch unit)
+    // =========================================================================
+    input l1i_req_valid,
+    input [63:0] l1i_req_addr,
+    output l1i_tag_hit,
+    output [3:0] l1i_way,
+    input [63:0] l1i_data_addr,
+    input [3:0] l1i_data_way,
+    input l1i_data_req,
+    output [255:0] l1i_data,
+    output l1i_data_valid,
+
+    // L1I Miss handling
+    input l1i_miss_pending,
+    input [63:0] l1i_miss_addr,
+    output l1i_fill_valid,
+    output [255:0] l1i_fill_data,
+
+    // I-TLB interface
+    input [63:0] itlb_vaddr,
+    input itlb_req_valid,
+    output itlb_hit,
+    output [63:0] itlb_paddr,
+    output itlb_perm_error,
+
+    // =========================================================================
+    // L1D-Cache Interface (from load/store units)
+    // =========================================================================
+    // Load ports (2)
+    input [1:0] l1d_load_valid,
+    input [63:0] l1d_load_addr_0,
+    input [63:0] l1d_load_addr_1,
+    output [1:0] l1d_load_hit,
+    output [63:0] l1d_load_data_0,
+    output [63:0] l1d_load_data_1,
+
+    // Store port
+    input l1d_store_valid,
+    input [63:0] l1d_store_addr,
+    input [63:0] l1d_store_data,
+    input [7:0] l1d_store_mask,
+    output l1d_store_complete,
+
+    // D-TLB interface
+    input [63:0] dtlb_vaddr,
+    input dtlb_req_valid,
+    output dtlb_hit,
+    output [63:0] dtlb_paddr,
+    output dtlb_perm_error,
+
+    // =========================================================================
+    // DRAM Interface
+    // =========================================================================
+    output dram_cmd_valid,
+    output [2:0] dram_cmd_type,    // 000=read, 001=write, 010=precharge, 011=activate
+    output [63:0] dram_addr,
+    output [511:0] dram_write_data,
+    input dram_cmd_ready,
+    input dram_resp_valid,
+    input [511:0] dram_resp_data,
+
+    // =========================================================================
+    // Configuration and Status
+    // =========================================================================
+    input [7:0] cache_config,      // Configuration bits
+    output [31:0] l1i_stats,       // Hit/miss counters
+    output [31:0] l1d_stats,
+    output [31:0] l2_stats,
+    output [31:0] l3_stats
+);
+    // =========================================================================
+    // Internal Signals
+    // =========================================================================
+
+    // L1I <-> L2 interface
+    wire l1i_l2_req_valid;
+    wire [63:0] l1i_l2_req_addr;
+    wire l1i_l2_resp_valid;
+    wire [511:0] l1i_l2_resp_data;
+
+    // L1D <-> L2 interface
+    wire l1d_l2_req_valid;
+    wire [63:0] l1d_l2_req_addr;
+    wire l1d_l2_req_write;
+    wire [511:0] l1d_l2_req_data;
+    wire l1d_l2_resp_valid;
+    wire [511:0] l1d_l2_resp_data;
+
+    // L2 <-> L3 interface
+    wire l2_l3_req_valid;
+    wire [63:0] l2_l3_req_addr;
+    wire l2_l3_req_write;
+    wire [511:0] l2_l3_req_data;
+    wire l2_l3_resp_valid;
+    wire [511:0] l2_l3_resp_data;
+
+    // L3 <-> Memory Controller interface
+    wire l3_mem_req_valid;
+    wire [63:0] l3_mem_req_addr;
+    wire l3_mem_req_write;
+    wire [511:0] l3_mem_req_data;
+    wire l3_mem_resp_valid;
+    wire [511:0] l3_mem_resp_data;
+
+    // Prefetcher interface
+    wire pf_req_valid;
+    wire [63:0] pf_req_addr;
+    wire pf_resp_valid;
+
+    // TLB <-> Page Walker interface
+    wire itlb_miss, dtlb_miss;
+    wire [63:0] ptw_vaddr;
+    wire ptw_req_valid;
+    wire ptw_resp_valid;
+    wire [63:0] ptw_paddr;
+    wire [7:0] ptw_perms;
+
+    // STLB interface
+    wire stlb_hit;
+    wire [63:0] stlb_paddr;
+    wire [7:0] stlb_perms;
+
+    // =========================================================================
+    // L1 Instruction Cache (32KB, 8-way)
+    // =========================================================================
+    l1i_cache l1i(
+        .clk(clk),
+        .rst(rst),
+        .req_valid(l1i_req_valid),
+        .req_addr(l1i_req_addr),
+        .tag_hit(l1i_tag_hit),
+        .hit_way(l1i_way),
+        .data_addr(l1i_data_addr),
+        .data_way(l1i_data_way),
+        .data_req(l1i_data_req),
+        .data_out(l1i_data),
+        .data_valid(l1i_data_valid),
+        .miss_req_valid(l1i_l2_req_valid),
+        .miss_req_addr(l1i_l2_req_addr),
+        .fill_valid(l1i_l2_resp_valid),
+        .fill_data(l1i_l2_resp_data[255:0]),
+        .fill_done(l1i_fill_valid),
+        .fill_data_out(l1i_fill_data),
+        .stats(l1i_stats)
+    );
+
+    // =========================================================================
+    // L1 Data Cache (48KB, 12-way)
+    // =========================================================================
+    l1d_cache l1d(
+        .clk(clk),
+        .rst(rst),
+        // Load port 0
+        .load_0_valid(l1d_load_valid[0]),
+        .load_0_addr(l1d_load_addr_0),
+        .load_0_hit(l1d_load_hit[0]),
+        .load_0_data(l1d_load_data_0),
+        // Load port 1
+        .load_1_valid(l1d_load_valid[1]),
+        .load_1_addr(l1d_load_addr_1),
+        .load_1_hit(l1d_load_hit[1]),
+        .load_1_data(l1d_load_data_1),
+        // Store port
+        .store_valid(l1d_store_valid),
+        .store_addr(l1d_store_addr),
+        .store_data(l1d_store_data),
+        .store_mask(l1d_store_mask),
+        .store_complete(l1d_store_complete),
+        // L2 interface
+        .miss_req_valid(l1d_l2_req_valid),
+        .miss_req_addr(l1d_l2_req_addr),
+        .miss_req_write(l1d_l2_req_write),
+        .miss_req_data(l1d_l2_req_data),
+        .fill_valid(l1d_l2_resp_valid),
+        .fill_data(l1d_l2_resp_data),
+        .stats(l1d_stats)
+    );
+
+    // =========================================================================
+    // I-TLB (64 entries, fully associative)
+    // =========================================================================
+    itlb_l1 itlb(
+        .clk(clk),
+        .rst(rst),
+        .lookup_vaddr(itlb_vaddr),
+        .lookup_valid(itlb_req_valid),
+        .hit(itlb_hit),
+        .paddr(itlb_paddr),
+        .perm_error(itlb_perm_error),
+        .miss(itlb_miss),
+        .stlb_req_valid(),
+        .stlb_req_vaddr(),
+        .stlb_resp_valid(stlb_hit),
+        .stlb_resp_paddr(stlb_paddr),
+        .stlb_resp_perms(stlb_perms),
+        .invalidate(1'b0),
+        .invalidate_addr(64'b0)
+    );
+
+    // =========================================================================
+    // D-TLB L1 (64 entries)
+    // =========================================================================
+    dtlb_l1 dtlb(
+        .clk(clk),
+        .rst(rst),
+        .lookup_vaddr(dtlb_vaddr),
+        .lookup_valid(dtlb_req_valid),
+        .hit(dtlb_hit),
+        .paddr(dtlb_paddr),
+        .perm_error(dtlb_perm_error),
+        .miss(dtlb_miss),
+        .stlb_req_valid(),
+        .stlb_req_vaddr(),
+        .stlb_resp_valid(stlb_hit),
+        .stlb_resp_paddr(stlb_paddr),
+        .stlb_resp_perms(stlb_perms),
+        .invalidate(1'b0),
+        .invalidate_addr(64'b0)
+    );
+
+    // =========================================================================
+    // Shared TLB (1536 entries)
+    // =========================================================================
+    stlb shared_tlb(
+        .clk(clk),
+        .rst(rst),
+        // I-TLB miss interface
+        .itlb_req_valid(itlb_miss),
+        .itlb_req_vaddr(itlb_vaddr),
+        .itlb_resp_valid(),
+        .itlb_resp_paddr(),
+        .itlb_resp_perms(),
+        // D-TLB miss interface
+        .dtlb_req_valid(dtlb_miss),
+        .dtlb_req_vaddr(dtlb_vaddr),
+        .dtlb_resp_valid(),
+        .dtlb_resp_paddr(),
+        .dtlb_resp_perms(),
+        // Unified lookup
+        .lookup_hit(stlb_hit),
+        .lookup_paddr(stlb_paddr),
+        .lookup_perms(stlb_perms),
+        // Page walker interface
+        .miss_valid(),
+        .miss_vaddr(),
+        .fill_valid(ptw_resp_valid),
+        .fill_vaddr(ptw_vaddr),
+        .fill_paddr(ptw_paddr),
+        .fill_perms(ptw_perms),
+        .invalidate(1'b0),
+        .invalidate_addr(64'b0)
+    );
+
+    // =========================================================================
+    // Page Table Walker
+    // =========================================================================
+    page_walker ptw(
+        .clk(clk),
+        .rst(rst),
+        .req_valid(ptw_req_valid),
+        .req_vaddr(ptw_vaddr),
+        .resp_valid(ptw_resp_valid),
+        .resp_paddr(ptw_paddr),
+        .resp_perms(ptw_perms),
+        .resp_fault(),
+        .mem_req_valid(),
+        .mem_req_addr(),
+        .mem_resp_valid(dram_resp_valid),
+        .mem_resp_data(dram_resp_data[63:0]),
+        .satp(64'h8000_0000_0000_0000)  // Page table base
+    );
+
+    // =========================================================================
+    // L2 Unified Cache (512KB, 8-way)
+    // =========================================================================
+    l2_cache l2(
+        .clk(clk),
+        .rst(rst),
+        // L1I interface
+        .l1i_req_valid(l1i_l2_req_valid),
+        .l1i_req_addr(l1i_l2_req_addr),
+        .l1i_resp_valid(l1i_l2_resp_valid),
+        .l1i_resp_data(l1i_l2_resp_data),
+        // L1D interface
+        .l1d_req_valid(l1d_l2_req_valid),
+        .l1d_req_addr(l1d_l2_req_addr),
+        .l1d_req_write(l1d_l2_req_write),
+        .l1d_req_data(l1d_l2_req_data),
+        .l1d_resp_valid(l1d_l2_resp_valid),
+        .l1d_resp_data(l1d_l2_resp_data),
+        // L3 interface
+        .miss_req_valid(l2_l3_req_valid),
+        .miss_req_addr(l2_l3_req_addr),
+        .miss_req_write(l2_l3_req_write),
+        .miss_req_data(l2_l3_req_data),
+        .fill_valid(l2_l3_resp_valid),
+        .fill_data(l2_l3_resp_data),
+        // Prefetch interface
+        .pf_req_valid(pf_req_valid),
+        .pf_req_addr(pf_req_addr),
+        .pf_resp_valid(pf_resp_valid),
+        .stats(l2_stats)
+    );
+
+    // =========================================================================
+    // L3 Shared Cache (2MB, 16-way)
+    // =========================================================================
+    l3_cache l3(
+        .clk(clk),
+        .rst(rst),
+        // L2 interface
+        .l2_req_valid(l2_l3_req_valid),
+        .l2_req_addr(l2_l3_req_addr),
+        .l2_req_write(l2_l3_req_write),
+        .l2_req_data(l2_l3_req_data),
+        .l2_resp_valid(l2_l3_resp_valid),
+        .l2_resp_data(l2_l3_resp_data),
+        // Memory controller interface
+        .mem_req_valid(l3_mem_req_valid),
+        .mem_req_addr(l3_mem_req_addr),
+        .mem_req_write(l3_mem_req_write),
+        .mem_req_data(l3_mem_req_data),
+        .mem_resp_valid(l3_mem_resp_valid),
+        .mem_resp_data(l3_mem_resp_data),
+        .stats(l3_stats)
+    );
+
+    // =========================================================================
+    // Prefetcher
+    // =========================================================================
+    prefetcher pf(
+        .clk(clk),
+        .rst(rst),
+        // Load stream monitoring
+        .load_valid(l1d_load_valid),
+        .load_addr_0(l1d_load_addr_0),
+        .load_addr_1(l1d_load_addr_1),
+        .load_miss(~l1d_load_hit),
+        // Prefetch requests to L2
+        .pf_req_valid(pf_req_valid),
+        .pf_req_addr(pf_req_addr),
+        .pf_resp_valid(pf_resp_valid),
+        // Configuration
+        .enable(cache_config[0]),
+        .aggressiveness(cache_config[3:1])
+    );
+
+    // =========================================================================
+    // Memory Controller
+    // =========================================================================
+    memory_controller memctl(
+        .clk(clk),
+        .rst(rst),
+        // L3 interface
+        .req_valid(l3_mem_req_valid),
+        .req_addr(l3_mem_req_addr),
+        .req_write(l3_mem_req_write),
+        .req_data(l3_mem_req_data),
+        .resp_valid(l3_mem_resp_valid),
+        .resp_data(l3_mem_resp_data),
+        // DRAM interface
+        .dram_cmd_valid(dram_cmd_valid),
+        .dram_cmd_type(dram_cmd_type),
+        .dram_addr(dram_addr),
+        .dram_write_data(dram_write_data),
+        .dram_cmd_ready(dram_cmd_ready),
+        .dram_resp_valid(dram_resp_valid),
+        .dram_resp_data(dram_resp_data)
+    );
+
+endmodule

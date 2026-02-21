@@ -1,0 +1,617 @@
+// ABOUTME: Single CPU core integration - connects all pipeline stages.
+// ABOUTME: Instantiates fetch through commit with branch predictor, PRFs, and OOO structures.
+
+module cpu_core(
+    input clk,
+    input rst,
+    input [63:0] reset_pc,
+    input thread_id,
+
+    // I-Cache interface
+    output icache_req_valid,
+    output [63:0] icache_addr,
+    input icache_tag_hit,
+    input [3:0] icache_way,
+    output [63:0] icache_data_addr,
+    output [3:0] icache_data_way,
+    output icache_data_req,
+    input [255:0] icache_data,
+    input icache_data_valid,
+
+    // I-TLB interface
+    output [63:0] itlb_vaddr,
+    output itlb_req_valid,
+    input itlb_hit,
+    input [63:0] itlb_paddr,
+    input itlb_perm_error,
+
+    // D-Cache load interface (2 ports)
+    output [1:0] dcache_load_valid,
+    output [63:0] dcache_load_addr_0,
+    output [63:0] dcache_load_addr_1,
+    input [1:0] dcache_load_hit,
+    input [63:0] dcache_load_data_0,
+    input [63:0] dcache_load_data_1,
+
+    // D-Cache store interface
+    output dcache_store_valid,
+    output [63:0] dcache_store_addr,
+    output [63:0] dcache_store_data,
+    output [7:0] dcache_store_mask,
+    input dcache_store_complete,
+
+    // D-TLB interface
+    output [63:0] dtlb_vaddr,
+    output dtlb_req_valid,
+    input dtlb_hit,
+    input [63:0] dtlb_paddr,
+    input dtlb_perm_error,
+
+    // I-Cache miss interface
+    output icache_miss_pending,
+    output [63:0] icache_miss_addr,
+    input icache_fill_valid,
+    input [255:0] icache_fill_data,
+
+    // Status and debug
+    output [63:0] committed_pc,
+    output [7:0] ipc_counter,
+    output [3:0] pipeline_stall_reason,
+
+    // Interrupts
+    input [63:0] interrupt_pending,
+    input interrupt_enable,
+    output interrupt_ack
+);
+    // =========================================================================
+    // Internal signals
+    // =========================================================================
+
+    // Global stall signal
+    wire global_stall;
+    wire fetch_stall, decode_stall, rename_stall, dispatch_stall;
+    wire issue_stall, execute_stall, writeback_stall, commit_stall;
+
+    // Flush signals
+    wire flush_pipeline;
+    wire [63:0] flush_redirect_pc;
+
+    // Branch prediction interface
+    wire [63:0] bp_lookup_pc;
+    wire bp_lookup_valid;
+    wire bp_prediction_valid;
+    wire bp_taken;
+    wire [63:0] bp_target;
+    wire bp_confidence;
+    wire [1:0] bp_type;
+
+    // BTB interface
+    wire [63:0] btb_lookup_pc;
+    wire btb_lookup_valid;
+    wire btb_hit;
+    wire [63:0] btb_target;
+    wire [1:0] btb_type;
+
+    // RAS interface
+    wire ras_push_en;
+    wire [63:0] ras_push_addr;
+    wire ras_pop_en;
+    wire [63:0] ras_top;
+    wire ras_empty;
+
+    // Global history
+    wire [127:0] branch_history;
+
+    // Branch update interface (from execute)
+    wire branch_update_valid;
+    wire [63:0] branch_update_pc;
+    wire branch_update_taken;
+    wire [63:0] branch_update_target;
+    wire [1:0] branch_update_type;
+    wire branch_update_mispredict;
+    wire [127:0] branch_update_history;
+
+    // Fetch to decode interface
+    wire [255:0] fetch_instr_data;
+    wire [7:0] fetch_instr_valid;
+    wire [63:0] fetch_pc;
+    wire fetch_valid;
+    wire fetch_predicted_taken;
+    wire [63:0] fetch_predicted_target;
+    wire fetch_is_call, fetch_is_ret;
+    wire fetch_confidence;
+
+    // Decode to rename interface
+    wire [1599:0] decode_uops;  // 8 uops x 200 bits
+    wire [7:0] decode_uop_valid;
+    wire [63:0] decode_pc;
+    wire decode_valid;
+    wire decode_has_branch;
+    wire [2:0] decode_branch_idx;
+    wire decode_predicted_taken;
+    wire [63:0] decode_predicted_target;
+    wire [7:0] decode_needs_rob;
+    wire [7:0] decode_needs_lq;
+    wire [7:0] decode_needs_sq;
+
+    // Rename to dispatch interface
+    wire [1599:0] rename_uops;
+    wire [7:0] rename_uop_valid;
+    wire [63:0] rename_pc;
+    wire rename_valid;
+    wire [55:0] rename_prs1;   // 8 x 7-bit physical register specifiers
+    wire [55:0] rename_prs2;
+    wire [55:0] rename_prs3;
+    wire [55:0] rename_prd;
+    wire [55:0] rename_prd_old;  // For recovery on mispredict
+
+    // Dispatch to issue interface
+    wire [7:0] dispatch_valid;
+    wire [1599:0] dispatch_uops;
+    wire [55:0] dispatch_prs1, dispatch_prs2, dispatch_prd;
+    wire [63:0] dispatch_rob_idx;  // 8 x 8-bit ROB indices
+
+    // Issue to execute interface
+    wire [7:0] issue_valid;
+    wire [1599:0] issue_uops;
+    wire [55:0] issue_prs1, issue_prs2, issue_prd;
+    wire [511:0] issue_rs1_data;  // 8 x 64-bit
+    wire [511:0] issue_rs2_data;
+    wire [63:0] issue_rob_idx;
+
+    // Execute results
+    wire [7:0] exec_complete;
+    wire [511:0] exec_results;
+    wire [55:0] exec_prd;
+    wire [63:0] exec_rob_idx;
+    wire [7:0] exec_exception;
+
+    // Writeback to PRF
+    wire [7:0] wb_valid;
+    wire [55:0] wb_prd;
+    wire [511:0] wb_data;
+
+    // ROB interface
+    wire [7:0] rob_alloc_valid;
+    wire [63:0] rob_alloc_idx;
+    wire [7:0] rob_complete_valid;
+    wire [63:0] rob_complete_idx;
+    wire [7:0] commit_valid;
+    wire [63:0] commit_rob_idx;
+    wire [7:0] commit_exception;
+    wire rob_full;
+    wire rob_empty;
+
+    // Load/store queue interfaces
+    wire [1:0] lq_alloc_valid;
+    wire [13:0] lq_alloc_idx;
+    wire lq_full;
+    wire sq_alloc_valid;
+    wire [6:0] sq_alloc_idx;
+    wire sq_full;
+
+    // =========================================================================
+    // Stall logic
+    // =========================================================================
+    wire resource_stall = rob_full | lq_full | sq_full;
+    assign global_stall = resource_stall | fetch_stall | decode_stall;
+
+    assign fetch_stall = resource_stall;
+    assign decode_stall = resource_stall;
+    assign rename_stall = resource_stall;
+    assign dispatch_stall = resource_stall;
+
+    // Pipeline stall reason encoding
+    assign pipeline_stall_reason = rob_full ? 4'b0001 :
+                                   lq_full ? 4'b0010 :
+                                   sq_full ? 4'b0100 :
+                                   4'b0000;
+
+    // =========================================================================
+    // Branch Predictor Integration
+    // =========================================================================
+    branch_predictor_top bp(
+        .clk(clk),
+        .rst(rst),
+        .thread_id(thread_id),
+        .pc(bp_lookup_pc),
+        .predict_valid(bp_lookup_valid),
+        .prediction_valid(bp_prediction_valid),
+        .prediction_taken(bp_taken),
+        .prediction_target(bp_target),
+        .prediction_type(bp_type),
+        .prediction_confidence(),
+        .history(branch_history),
+        .update_valid(branch_update_valid),
+        .update_pc(branch_update_pc),
+        .update_taken(branch_update_taken),
+        .update_target(branch_update_target),
+        .update_type(branch_update_type),
+        .update_thread(thread_id),
+        .update_mispredict(branch_update_mispredict),
+        .update_history(branch_update_history),
+        .ras_push_en(ras_push_en),
+        .ras_push_addr(ras_push_addr),
+        .ras_pop_en(ras_pop_en),
+        .checkpoint_save(1'b0),
+        .checkpoint_restore(flush_pipeline),
+        .checkpoint_id(3'b0)
+    );
+
+    // Global history register
+    history_registers ghr(
+        .clk(clk),
+        .rst(rst),
+        .history_t0(branch_history),
+        .update_en_t0(branch_update_valid & ~thread_id),
+        .update_taken_t0(branch_update_taken),
+        .history_t1(),
+        .update_en_t1(branch_update_valid & thread_id),
+        .update_taken_t1(branch_update_taken),
+        .checkpoint_save(1'b0),
+        .checkpoint_restore(flush_pipeline),
+        .thread_id(thread_id),
+        .checkpoint_id(3'b0),
+        .restore_history(128'b0)
+    );
+
+    // =========================================================================
+    // Fetch Unit (F1-F4)
+    // =========================================================================
+    fetch_unit fetch(
+        .clk(clk),
+        .rst(rst),
+        .thread_id(thread_id),
+        .stall(fetch_stall),
+        .start_pc(reset_pc),
+        .start_valid(1'b1),
+        .bp_lookup_pc(bp_lookup_pc),
+        .bp_lookup_valid(bp_lookup_valid),
+        .bp_taken(bp_taken),
+        .bp_target(bp_target),
+        .bp_confidence(bp_confidence),
+        .btb_lookup_pc(btb_lookup_pc),
+        .btb_lookup_valid(btb_lookup_valid),
+        .btb_hit(bp_prediction_valid),
+        .btb_target(bp_target),
+        .btb_type(bp_type),
+        .ras_pop_valid(fetch_is_ret),
+        .ras_top(ras_top),
+        .icache_addr(icache_addr),
+        .icache_req_valid(icache_req_valid),
+        .icache_tag_hit(icache_tag_hit),
+        .icache_way(icache_way),
+        .icache_data_addr(icache_data_addr),
+        .icache_data_way(icache_data_way),
+        .icache_data_req(icache_data_req),
+        .icache_data(icache_data),
+        .icache_data_valid(icache_data_valid),
+        .itlb_vaddr(itlb_vaddr),
+        .itlb_req_valid(itlb_req_valid),
+        .itlb_hit(itlb_hit),
+        .itlb_paddr(itlb_paddr),
+        .itlb_perm_error(itlb_perm_error),
+        .miss_pending(icache_miss_pending),
+        .miss_addr(icache_miss_addr),
+        .fetch_instr_data(fetch_instr_data),
+        .fetch_instr_valid(fetch_instr_valid),
+        .fetch_pc(fetch_pc),
+        .fetch_valid(fetch_valid),
+        .fetch_predicted_taken(fetch_predicted_taken),
+        .fetch_predicted_target(fetch_predicted_target),
+        .fetch_is_call(fetch_is_call),
+        .fetch_is_ret(fetch_is_ret),
+        .fetch_confidence(fetch_confidence),
+        .redirect_valid(flush_pipeline),
+        .redirect_pc(flush_redirect_pc),
+        .flush(flush_pipeline)
+    );
+
+    // =========================================================================
+    // Decode Unit (F5-F7)
+    // =========================================================================
+    decode_unit decode(
+        .clk(clk),
+        .rst(rst),
+        .stall(decode_stall),
+        .thread_id(thread_id),
+        .fetch_instr_data(fetch_instr_data),
+        .fetch_instr_valid(fetch_instr_valid),
+        .fetch_pc(fetch_pc),
+        .fetch_valid(fetch_valid),
+        .fetch_predicted_taken(fetch_predicted_taken),
+        .fetch_predicted_target(fetch_predicted_target),
+        .fetch_is_call(fetch_is_call),
+        .fetch_is_ret(fetch_is_ret),
+        .decode_uops(decode_uops),
+        .decode_uop_valid(decode_uop_valid),
+        .decode_pc(decode_pc),
+        .decode_valid(decode_valid),
+        .decode_has_branch(decode_has_branch),
+        .decode_branch_idx(decode_branch_idx),
+        .decode_predicted_taken(decode_predicted_taken),
+        .decode_predicted_target(decode_predicted_target),
+        .decode_needs_rob(decode_needs_rob),
+        .decode_needs_lq(decode_needs_lq),
+        .decode_needs_sq(decode_needs_sq),
+        .flush(flush_pipeline)
+    );
+
+    // =========================================================================
+    // Rename Stage (F8)
+    // =========================================================================
+    rename_stage rename(
+        .clk(clk),
+        .rst(rst),
+        .stall(rename_stall),
+        .thread_id(thread_id),
+        .decode_uops(decode_uops),
+        .decode_uop_valid(decode_uop_valid),
+        .decode_pc(decode_pc),
+        .decode_valid(decode_valid),
+        .rename_uops(rename_uops),
+        .rename_uop_valid(rename_uop_valid),
+        .rename_pc(rename_pc),
+        .rename_valid(rename_valid),
+        .rename_prs1(rename_prs1),
+        .rename_prs2(rename_prs2),
+        .rename_prs3(rename_prs3),
+        .rename_prd(rename_prd),
+        .rename_prd_old(rename_prd_old),
+        .commit_valid(commit_valid),
+        .commit_prd(wb_prd),
+        .commit_ard(),
+        .flush(flush_pipeline),
+        .flush_rat_restore(flush_pipeline)
+    );
+
+    // =========================================================================
+    // Dispatch Stage (F9)
+    // =========================================================================
+    dispatch_stage dispatch(
+        .clk(clk),
+        .rst(rst),
+        .stall(dispatch_stall),
+        .thread_id(thread_id),
+        .rename_uops(rename_uops),
+        .rename_uop_valid(rename_uop_valid),
+        .rename_pc(rename_pc),
+        .rename_valid(rename_valid),
+        .rename_prs1(rename_prs1),
+        .rename_prs2(rename_prs2),
+        .rename_prd(rename_prd),
+        .dispatch_valid(dispatch_valid),
+        .dispatch_uops(dispatch_uops),
+        .dispatch_prs1(dispatch_prs1),
+        .dispatch_prs2(dispatch_prs2),
+        .dispatch_prd(dispatch_prd),
+        .dispatch_rob_idx(dispatch_rob_idx),
+        .rob_alloc_valid(rob_alloc_valid),
+        .rob_alloc_idx(rob_alloc_idx),
+        .rob_full(rob_full),
+        .lq_alloc_valid(lq_alloc_valid),
+        .lq_alloc_idx(lq_alloc_idx),
+        .lq_full(lq_full),
+        .sq_alloc_valid(sq_alloc_valid),
+        .sq_alloc_idx(sq_alloc_idx),
+        .sq_full(sq_full),
+        .flush(flush_pipeline)
+    );
+
+    // =========================================================================
+    // Reorder Buffer
+    // =========================================================================
+    rob rob_inst(
+        .clk(clk),
+        .rst(rst),
+        .thread_id(thread_id),
+        .alloc_valid(rob_alloc_valid),
+        .alloc_pc(rename_pc),
+        .alloc_uops(dispatch_uops),
+        .alloc_prd(dispatch_prd),
+        .alloc_idx(rob_alloc_idx),
+        .complete_valid(exec_complete),
+        .complete_idx(exec_rob_idx),
+        .complete_exception(exec_exception),
+        .commit_valid(commit_valid),
+        .commit_idx(commit_rob_idx),
+        .commit_pc(committed_pc),
+        .commit_exception(commit_exception),
+        .full(rob_full),
+        .empty(rob_empty),
+        .flush(flush_pipeline),
+        .flush_idx()
+    );
+
+    // =========================================================================
+    // Issue Stage (F10)
+    // =========================================================================
+    issue_stage issue(
+        .clk(clk),
+        .rst(rst),
+        .stall(issue_stall),
+        .thread_id(thread_id),
+        .dispatch_valid(dispatch_valid),
+        .dispatch_uops(dispatch_uops),
+        .dispatch_prs1(dispatch_prs1),
+        .dispatch_prs2(dispatch_prs2),
+        .dispatch_prd(dispatch_prd),
+        .dispatch_rob_idx(dispatch_rob_idx),
+        .wb_valid(wb_valid),
+        .wb_prd(wb_prd),
+        .issue_valid(issue_valid),
+        .issue_uops(issue_uops),
+        .issue_prs1(issue_prs1),
+        .issue_prs2(issue_prs2),
+        .issue_prd(issue_prd),
+        .issue_rs1_data(issue_rs1_data),
+        .issue_rs2_data(issue_rs2_data),
+        .issue_rob_idx(issue_rob_idx),
+        .flush(flush_pipeline)
+    );
+
+    // =========================================================================
+    // Integer Physical Register File (192 entries)
+    // =========================================================================
+    integer_prf int_prf(
+        .clk(clk),
+        .rst(rst),
+        .read_addr_0(issue_prs1[6:0]),
+        .read_addr_1(issue_prs1[13:7]),
+        .read_addr_2(issue_prs1[20:14]),
+        .read_addr_3(issue_prs1[27:21]),
+        .read_addr_4(issue_prs2[6:0]),
+        .read_addr_5(issue_prs2[13:7]),
+        .read_addr_6(issue_prs2[20:14]),
+        .read_addr_7(issue_prs2[27:21]),
+        .read_data_0(issue_rs1_data[63:0]),
+        .read_data_1(issue_rs1_data[127:64]),
+        .read_data_2(issue_rs1_data[191:128]),
+        .read_data_3(issue_rs1_data[255:192]),
+        .read_data_4(issue_rs2_data[63:0]),
+        .read_data_5(issue_rs2_data[127:64]),
+        .read_data_6(issue_rs2_data[191:128]),
+        .read_data_7(issue_rs2_data[255:192]),
+        .write_en_0(wb_valid[0]),
+        .write_en_1(wb_valid[1]),
+        .write_en_2(wb_valid[2]),
+        .write_en_3(wb_valid[3]),
+        .write_addr_0(wb_prd[6:0]),
+        .write_addr_1(wb_prd[13:7]),
+        .write_addr_2(wb_prd[20:14]),
+        .write_addr_3(wb_prd[27:21]),
+        .write_data_0(wb_data[63:0]),
+        .write_data_1(wb_data[127:64]),
+        .write_data_2(wb_data[191:128]),
+        .write_data_3(wb_data[255:192])
+    );
+
+    // =========================================================================
+    // Execute Stage (F11)
+    // =========================================================================
+    execute_stage execute(
+        .clk(clk),
+        .rst(rst),
+        .thread_id(thread_id),
+        .issue_valid(issue_valid),
+        .issue_uops(issue_uops),
+        .issue_prs1(issue_prs1),
+        .issue_prs2(issue_prs2),
+        .issue_prd(issue_prd),
+        .issue_rs1_data(issue_rs1_data),
+        .issue_rs2_data(issue_rs2_data),
+        .issue_rob_idx(issue_rob_idx),
+        .exec_complete(exec_complete),
+        .exec_results(exec_results),
+        .exec_prd(exec_prd),
+        .exec_rob_idx(exec_rob_idx),
+        .exec_exception(exec_exception),
+        .branch_taken(branch_update_taken),
+        .branch_target(branch_update_target),
+        .branch_mispredict(branch_update_mispredict),
+        .dcache_load_valid(dcache_load_valid),
+        .dcache_load_addr_0(dcache_load_addr_0),
+        .dcache_load_addr_1(dcache_load_addr_1),
+        .dcache_load_hit(dcache_load_hit),
+        .dcache_load_data_0(dcache_load_data_0),
+        .dcache_load_data_1(dcache_load_data_1),
+        .dcache_store_valid(dcache_store_valid),
+        .dcache_store_addr(dcache_store_addr),
+        .dcache_store_data(dcache_store_data),
+        .dcache_store_mask(dcache_store_mask),
+        .dcache_store_complete(dcache_store_complete),
+        .dtlb_vaddr(dtlb_vaddr),
+        .dtlb_req_valid(dtlb_req_valid),
+        .dtlb_hit(dtlb_hit),
+        .dtlb_paddr(dtlb_paddr),
+        .dtlb_perm_error(dtlb_perm_error),
+        .flush(flush_pipeline)
+    );
+
+    // Branch update signals
+    assign branch_update_valid = exec_complete[0] & (issue_uops[79:76] == 4'b0010);  // Branch EU
+    assign branch_update_pc = issue_uops[175:112];  // PC field from uop
+
+    // =========================================================================
+    // Writeback Stage (F12)
+    // =========================================================================
+    writeback_stage writeback(
+        .clk(clk),
+        .rst(rst),
+        .thread_id(thread_id),
+        .exec_complete(exec_complete),
+        .exec_results(exec_results),
+        .exec_prd(exec_prd),
+        .exec_rob_idx(exec_rob_idx),
+        .exec_exception(exec_exception),
+        .wb_valid(wb_valid),
+        .wb_prd(wb_prd),
+        .wb_data(wb_data),
+        .rob_complete_valid(rob_complete_valid),
+        .rob_complete_idx(rob_complete_idx),
+        .flush(flush_pipeline)
+    );
+
+    // =========================================================================
+    // Commit Stage (F13)
+    // =========================================================================
+    commit_stage commit(
+        .clk(clk),
+        .rst(rst),
+        .thread_id(thread_id),
+        .rob_head_valid(~rob_empty),
+        .rob_head_complete(rob_complete_valid != 8'b0),
+        .rob_head_exception(commit_exception),
+        .rob_head_pc(committed_pc),
+        .commit_valid(commit_valid),
+        .commit_idx(commit_rob_idx),
+        .flush_pipeline(flush_pipeline),
+        .flush_redirect_pc(flush_redirect_pc),
+        .interrupt_pending(interrupt_pending),
+        .interrupt_enable(interrupt_enable),
+        .interrupt_ack(interrupt_ack),
+        .committed_count(ipc_counter)
+    );
+
+    // =========================================================================
+    // Load Queue
+    // =========================================================================
+    load_queue lq(
+        .clk(clk),
+        .rst(rst),
+        .thread_id(thread_id),
+        .alloc_valid(lq_alloc_valid),
+        .alloc_idx(lq_alloc_idx),
+        .full(lq_full),
+        .load_addr_valid(dcache_load_valid),
+        .load_addr_0(dcache_load_addr_0),
+        .load_addr_1(dcache_load_addr_1),
+        .load_data_valid(dcache_load_hit),
+        .load_data_0(dcache_load_data_0),
+        .load_data_1(dcache_load_data_1),
+        .commit_valid(commit_valid),
+        .commit_idx(commit_rob_idx),
+        .flush(flush_pipeline)
+    );
+
+    // =========================================================================
+    // Store Queue
+    // =========================================================================
+    store_queue sq(
+        .clk(clk),
+        .rst(rst),
+        .thread_id(thread_id),
+        .alloc_valid(sq_alloc_valid),
+        .alloc_idx(sq_alloc_idx),
+        .full(sq_full),
+        .store_addr_valid(dcache_store_valid),
+        .store_addr(dcache_store_addr),
+        .store_data(dcache_store_data),
+        .store_mask(dcache_store_mask),
+        .store_complete(dcache_store_complete),
+        .commit_valid(commit_valid[0]),
+        .commit_idx(commit_rob_idx[7:0]),
+        .flush(flush_pipeline)
+    );
+
+endmodule

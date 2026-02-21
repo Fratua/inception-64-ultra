@@ -1,0 +1,277 @@
+// ABOUTME: L1 Instruction Cache Miss Status Handling Registers per spec Section 5.1.
+// ABOUTME: 8 entries for tracking outstanding misses, ~25K gates.
+
+// MSHR entry state encoding
+// 00 = Invalid/Free
+// 01 = Pending (waiting for L2 response)
+// 10 = Filling (receiving data)
+// 11 = Complete (ready for tag/data write)
+
+// Single MSHR entry
+module l1i_mshr_entry(
+    input clk,
+    input rst,
+
+    // Entry state
+    output valid,
+    output [1:0] state,
+    output [63:0] addr,         // Physical address (line aligned)
+    output [6:0] set_idx,       // Target set
+    output [2:0] way,           // Target way (selected at allocation)
+    output thread_id,
+    output [7:0] rob_idx,       // ROB index for fetch restart
+
+    // Allocate interface
+    input allocate,
+    input [63:0] alloc_addr,
+    input [6:0] alloc_set,
+    input [2:0] alloc_way,
+    input alloc_thread,
+    input [7:0] alloc_rob,
+
+    // State transitions
+    input start_fill,          // L2 response started
+    input fill_complete,       // All data received
+
+    // Deallocate (after cache write complete)
+    input deallocate
+);
+    // State register (2 bits)
+    wire [1:0] state_reg;
+    wire [1:0] next_state = deallocate ? 2'b00 :
+                           fill_complete ? 2'b11 :
+                           start_fill ? 2'b10 :
+                           allocate ? 2'b01 :
+                           state_reg;
+
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        dff state_ff(.d(next_state[bit]), .clk(clk), .q(state_reg[bit]), .qn());
+    end endgenerate
+
+    assign state = state_reg;
+    assign valid = (state_reg != 2'b00);
+
+    // Address register (64 bits, line aligned so bottom 6 bits = 0)
+    wire [63:0] addr_reg;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d = allocate ? alloc_addr[bit] : addr_reg[bit];
+        dff addr_ff(.d(d), .clk(clk), .q(addr_reg[bit]), .qn());
+    end endgenerate
+    assign addr = addr_reg;
+
+    // Set index register (7 bits)
+    wire [6:0] set_reg;
+    generate for (bit = 0; bit < 7; bit = bit + 1) begin
+        wire d = allocate ? alloc_set[bit] : set_reg[bit];
+        dff set_ff(.d(d), .clk(clk), .q(set_reg[bit]), .qn());
+    end endgenerate
+    assign set_idx = set_reg;
+
+    // Way register (3 bits)
+    wire [2:0] way_reg;
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        wire d = allocate ? alloc_way[bit] : way_reg[bit];
+        dff way_ff(.d(d), .clk(clk), .q(way_reg[bit]), .qn());
+    end endgenerate
+    assign way = way_reg;
+
+    // Thread ID
+    wire thread_reg;
+    wire d_thread = allocate ? alloc_thread : thread_reg;
+    dff thread_ff(.d(d_thread), .clk(clk), .q(thread_reg), .qn());
+    assign thread_id = thread_reg;
+
+    // ROB index (8 bits)
+    wire [7:0] rob_reg;
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        wire d = allocate ? alloc_rob[bit] : rob_reg[bit];
+        dff rob_ff(.d(d), .clk(clk), .q(rob_reg[bit]), .qn());
+    end endgenerate
+    assign rob_idx = rob_reg;
+endmodule
+
+// Address CAM for checking if address already has pending MSHR
+module l1i_mshr_cam(
+    input [63:0] lookup_addr,
+    input [7:0] entry_valid,
+    input [63:0] entry_addr[7:0],
+
+    output hit,
+    output [2:0] hit_idx
+);
+    // Compare line-aligned addresses (bits 63:6)
+    wire [7:0] addr_match;
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign addr_match[i] = entry_valid[i] &
+                              (entry_addr[i][63:6] == lookup_addr[63:6]);
+    end endgenerate
+
+    assign hit = |addr_match;
+    assign hit_idx = addr_match[0] ? 3'd0 :
+                    addr_match[1] ? 3'd1 :
+                    addr_match[2] ? 3'd2 :
+                    addr_match[3] ? 3'd3 :
+                    addr_match[4] ? 3'd4 :
+                    addr_match[5] ? 3'd5 :
+                    addr_match[6] ? 3'd6 :
+                    addr_match[7] ? 3'd7 : 3'd0;
+endmodule
+
+// Free entry selector
+module l1i_mshr_free_sel(
+    input [7:0] entry_valid,
+    output has_free,
+    output [2:0] free_idx
+);
+    assign has_free = ~(&entry_valid);
+    assign free_idx = ~entry_valid[0] ? 3'd0 :
+                     ~entry_valid[1] ? 3'd1 :
+                     ~entry_valid[2] ? 3'd2 :
+                     ~entry_valid[3] ? 3'd3 :
+                     ~entry_valid[4] ? 3'd4 :
+                     ~entry_valid[5] ? 3'd5 :
+                     ~entry_valid[6] ? 3'd6 :
+                     ~entry_valid[7] ? 3'd7 : 3'd0;
+endmodule
+
+// Complete MSHR array (8 entries)
+module l1i_mshr(
+    input clk,
+    input rst,
+
+    // Miss request interface
+    input miss_valid,
+    input [63:0] miss_addr,
+    input [6:0] miss_set,
+    input [2:0] miss_way,
+    input miss_thread,
+    input [7:0] miss_rob,
+
+    // Allocation result
+    output miss_accepted,      // Miss was allocated
+    output miss_merged,        // Miss merged with existing entry
+    output [2:0] miss_mshr_idx,
+    output mshr_full,
+
+    // L2 request output
+    output l2_req_valid,
+    output [63:0] l2_req_addr,
+    output [2:0] l2_req_mshr_idx,
+
+    // L2 response input
+    input l2_resp_valid,
+    input [2:0] l2_resp_mshr_idx,
+    input l2_resp_start,       // First chunk of response
+    input l2_resp_complete,    // Last chunk of response
+
+    // Fill complete notification (from fill buffer)
+    input fill_write_complete,
+    input [2:0] fill_mshr_idx,
+
+    // Entry state outputs (for scheduling)
+    output [7:0] entry_valid,
+    output [1:0] entry_state[7:0],
+    output [63:0] entry_addr[7:0],
+    output [6:0] entry_set[7:0],
+    output [2:0] entry_way[7:0],
+    output [7:0] entry_thread,
+    output [7:0] entry_rob[7:0],
+
+    // Flush interface
+    input flush,
+    input flush_thread
+);
+    // Entry storage
+    wire [7:0] valid_bits;
+    wire [1:0] states[7:0];
+    wire [63:0] addrs[7:0];
+    wire [6:0] sets[7:0];
+    wire [2:0] ways[7:0];
+    wire [7:0] threads;
+    wire [7:0] robs[7:0];
+
+    // CAM lookup for merging
+    wire cam_hit;
+    wire [2:0] cam_hit_idx;
+    l1i_mshr_cam cam(
+        .lookup_addr(miss_addr),
+        .entry_valid(valid_bits),
+        .entry_addr(addrs),
+        .hit(cam_hit),
+        .hit_idx(cam_hit_idx)
+    );
+
+    // Free entry selection
+    wire has_free;
+    wire [2:0] free_idx;
+    l1i_mshr_free_sel free_sel(
+        .entry_valid(valid_bits),
+        .has_free(has_free),
+        .free_idx(free_idx)
+    );
+
+    // Allocation logic
+    wire do_allocate = miss_valid & ~cam_hit & has_free;
+    wire do_merge = miss_valid & cam_hit;
+    wire [2:0] alloc_idx = do_allocate ? free_idx : cam_hit_idx;
+
+    assign miss_accepted = do_allocate;
+    assign miss_merged = do_merge;
+    assign miss_mshr_idx = alloc_idx;
+    assign mshr_full = ~has_free & ~cam_hit;
+
+    // Instantiate 8 MSHR entries
+    generate for (i = 0; i < 8; i = i + 1) begin
+        wire entry_allocate = do_allocate & (free_idx == i);
+        wire entry_start_fill = l2_resp_valid & l2_resp_start & (l2_resp_mshr_idx == i);
+        wire entry_fill_complete = l2_resp_valid & l2_resp_complete & (l2_resp_mshr_idx == i);
+        wire entry_deallocate = fill_write_complete & (fill_mshr_idx == i);
+        wire entry_flush = flush & (threads[i] == flush_thread);
+
+        l1i_mshr_entry entry(
+            .clk(clk),
+            .rst(rst | entry_flush),
+            .valid(valid_bits[i]),
+            .state(states[i]),
+            .addr(addrs[i]),
+            .set_idx(sets[i]),
+            .way(ways[i]),
+            .thread_id(threads[i]),
+            .rob_idx(robs[i]),
+            .allocate(entry_allocate),
+            .alloc_addr(miss_addr),
+            .alloc_set(miss_set),
+            .alloc_way(miss_way),
+            .alloc_thread(miss_thread),
+            .alloc_rob(miss_rob),
+            .start_fill(entry_start_fill),
+            .fill_complete(entry_fill_complete),
+            .deallocate(entry_deallocate)
+        );
+
+        assign entry_valid[i] = valid_bits[i];
+        assign entry_state[i] = states[i];
+        assign entry_addr[i] = addrs[i];
+        assign entry_set[i] = sets[i];
+        assign entry_way[i] = ways[i];
+        assign entry_thread[i] = threads[i];
+        assign entry_rob[i] = robs[i];
+    end endgenerate
+
+    // L2 request generation (oldest pending entry)
+    wire [7:0] pending_mask;
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign pending_mask[i] = valid_bits[i] & (states[i] == 2'b01);
+    end endgenerate
+
+    assign l2_req_valid = |pending_mask;
+    assign l2_req_mshr_idx = pending_mask[0] ? 3'd0 :
+                            pending_mask[1] ? 3'd1 :
+                            pending_mask[2] ? 3'd2 :
+                            pending_mask[3] ? 3'd3 :
+                            pending_mask[4] ? 3'd4 :
+                            pending_mask[5] ? 3'd5 :
+                            pending_mask[6] ? 3'd6 :
+                            pending_mask[7] ? 3'd7 : 3'd0;
+    assign l2_req_addr = addrs[l2_req_mshr_idx];
+endmodule

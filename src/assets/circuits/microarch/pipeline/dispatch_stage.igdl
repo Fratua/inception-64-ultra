@@ -1,0 +1,528 @@
+// ABOUTME: Dispatch pipeline stage F9 per spec Section 4.1.
+// ABOUTME: 10-wide dispatch to issue queue, ROB, and load/store queues. ~30K gates.
+
+// F9: Dispatch Stage
+// Dispatches renamed micro-ops to:
+// - Issue Queue (IQ) for scheduling
+// - Reorder Buffer (ROB) for in-order commit
+// - Load Queue (LQ) for loads
+// - Store Queue (SQ) for stores
+module dispatch_stage_f9(
+    input clk,
+    input rst,
+    input stall,
+    input thread_id,
+
+    // From F8 (Rename)
+    input [1599:0] f8_uops,
+    input [7:0] f8_uop_valid,
+    input [63:0] f8_pc,
+    input f8_valid,
+    input f8_has_branch,
+    input [2:0] f8_branch_idx,
+    input f8_predicted_taken,
+    input [63:0] f8_predicted_target,
+    input [71:0] f8_ps1,
+    input [71:0] f8_ps2,
+    input [71:0] f8_ps3,
+    input [71:0] f8_pd,
+    input [71:0] f8_pd_old,
+    input [63:0] f8_rob_idx,
+
+    // Issue Queue interface (10 dispatch ports, but we have 8 uops)
+    output iq_dispatch_valid_0, iq_dispatch_valid_1, iq_dispatch_valid_2, iq_dispatch_valid_3,
+    output iq_dispatch_valid_4, iq_dispatch_valid_5, iq_dispatch_valid_6, iq_dispatch_valid_7,
+    output [6:0] iq_opcode_0, iq_opcode_1, iq_opcode_2, iq_opcode_3,
+    output [6:0] iq_opcode_4, iq_opcode_5, iq_opcode_6, iq_opcode_7,
+    output [8:0] iq_ps1_0, iq_ps1_1, iq_ps1_2, iq_ps1_3,
+    output [8:0] iq_ps1_4, iq_ps1_5, iq_ps1_6, iq_ps1_7,
+    output [8:0] iq_ps2_0, iq_ps2_1, iq_ps2_2, iq_ps2_3,
+    output [8:0] iq_ps2_4, iq_ps2_5, iq_ps2_6, iq_ps2_7,
+    output [8:0] iq_pd_0, iq_pd_1, iq_pd_2, iq_pd_3,
+    output [8:0] iq_pd_4, iq_pd_5, iq_pd_6, iq_pd_7,
+    output [7:0] iq_rob_0, iq_rob_1, iq_rob_2, iq_rob_3,
+    output [7:0] iq_rob_4, iq_rob_5, iq_rob_6, iq_rob_7,
+    output [3:0] iq_eu_0, iq_eu_1, iq_eu_2, iq_eu_3,
+    output [3:0] iq_eu_4, iq_eu_5, iq_eu_6, iq_eu_7,
+    input iq_full,
+
+    // ROB write interface (8 ports)
+    output rob_write_valid_0, rob_write_valid_1, rob_write_valid_2, rob_write_valid_3,
+    output rob_write_valid_4, rob_write_valid_5, rob_write_valid_6, rob_write_valid_7,
+    output [63:0] rob_pc_0, rob_pc_1, rob_pc_2, rob_pc_3,
+    output [63:0] rob_pc_4, rob_pc_5, rob_pc_6, rob_pc_7,
+    output [4:0] rob_rd_arch_0, rob_rd_arch_1, rob_rd_arch_2, rob_rd_arch_3,
+    output [4:0] rob_rd_arch_4, rob_rd_arch_5, rob_rd_arch_6, rob_rd_arch_7,
+    output [8:0] rob_rd_phys_0, rob_rd_phys_1, rob_rd_phys_2, rob_rd_phys_3,
+    output [8:0] rob_rd_phys_4, rob_rd_phys_5, rob_rd_phys_6, rob_rd_phys_7,
+    output [8:0] rob_rd_old_0, rob_rd_old_1, rob_rd_old_2, rob_rd_old_3,
+    output [8:0] rob_rd_old_4, rob_rd_old_5, rob_rd_old_6, rob_rd_old_7,
+    output rob_is_store_0, rob_is_store_1, rob_is_store_2, rob_is_store_3,
+    output rob_is_store_4, rob_is_store_5, rob_is_store_6, rob_is_store_7,
+    output rob_is_branch_0, rob_is_branch_1, rob_is_branch_2, rob_is_branch_3,
+    output rob_is_branch_4, rob_is_branch_5, rob_is_branch_6, rob_is_branch_7,
+
+    // Load Queue interface
+    output [3:0] lq_alloc_count,
+    output lq_alloc_valid_0, lq_alloc_valid_1, lq_alloc_valid_2, lq_alloc_valid_3,
+    output [7:0] lq_rob_idx_0, lq_rob_idx_1, lq_rob_idx_2, lq_rob_idx_3,
+    output [8:0] lq_dest_phys_0, lq_dest_phys_1, lq_dest_phys_2, lq_dest_phys_3,
+    input lq_full,
+
+    // Store Queue interface
+    output [3:0] sq_alloc_count,
+    output sq_alloc_valid_0, sq_alloc_valid_1, sq_alloc_valid_2, sq_alloc_valid_3,
+    output [7:0] sq_rob_idx_0, sq_rob_idx_1, sq_rob_idx_2, sq_rob_idx_3,
+    output [8:0] sq_data_phys_0, sq_data_phys_1, sq_data_phys_2, sq_data_phys_3,
+    input sq_full,
+
+    // Dispatch stall
+    output dispatch_stall
+);
+    // Extract uops
+    wire [199:0] uop[7:0];
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign uop[i] = f8_uops[i*200 +: 200];
+    end endgenerate
+
+    // Extract execution unit from each uop
+    wire [3:0] eu[7:0];
+    wire [6:0] opcode[7:0];
+    wire [4:0] arch_rd[7:0];
+    wire is_load[7:0], is_store[7:0], is_branch[7:0];
+
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign opcode[i] = uop[i][6:0];
+        assign eu[i] = uop[i][79:76];
+        assign arch_rd[i] = uop[i][26:22];
+        assign is_load[i] = (eu[i] == 4'b0011);  // EU_LOAD
+        assign is_store[i] = (eu[i] == 4'b0100); // EU_STORE
+        assign is_branch[i] = (eu[i] == 4'b0010); // EU_BRANCH
+    end endgenerate
+
+    // Extract physical register tags
+    wire [8:0] ps1[7:0], ps2[7:0], pd[7:0], pd_old[7:0];
+    wire [7:0] rob_idx[7:0];
+
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign ps1[i] = f8_ps1[i*9 +: 9];
+        assign ps2[i] = f8_ps2[i*9 +: 9];
+        assign pd[i] = f8_pd[i*9 +: 9];
+        assign pd_old[i] = f8_pd_old[i*9 +: 9];
+        assign rob_idx[i] = f8_rob_idx[i*8 +: 8];
+    end endgenerate
+
+    // Count loads and stores
+    wire [2:0] load_count = (is_load[0] & f8_uop_valid[0]) +
+                            (is_load[1] & f8_uop_valid[1]) +
+                            (is_load[2] & f8_uop_valid[2]) +
+                            (is_load[3] & f8_uop_valid[3]) +
+                            (is_load[4] & f8_uop_valid[4]) +
+                            (is_load[5] & f8_uop_valid[5]) +
+                            (is_load[6] & f8_uop_valid[6]) +
+                            (is_load[7] & f8_uop_valid[7]);
+
+    wire [2:0] store_count = (is_store[0] & f8_uop_valid[0]) +
+                             (is_store[1] & f8_uop_valid[1]) +
+                             (is_store[2] & f8_uop_valid[2]) +
+                             (is_store[3] & f8_uop_valid[3]) +
+                             (is_store[4] & f8_uop_valid[4]) +
+                             (is_store[5] & f8_uop_valid[5]) +
+                             (is_store[6] & f8_uop_valid[6]) +
+                             (is_store[7] & f8_uop_valid[7]);
+
+    // Stall conditions
+    assign dispatch_stall = stall | iq_full | lq_full | sq_full;
+
+    // Issue Queue dispatch (all 8 uops)
+    assign iq_dispatch_valid_0 = f8_uop_valid[0] & ~dispatch_stall;
+    assign iq_dispatch_valid_1 = f8_uop_valid[1] & ~dispatch_stall;
+    assign iq_dispatch_valid_2 = f8_uop_valid[2] & ~dispatch_stall;
+    assign iq_dispatch_valid_3 = f8_uop_valid[3] & ~dispatch_stall;
+    assign iq_dispatch_valid_4 = f8_uop_valid[4] & ~dispatch_stall;
+    assign iq_dispatch_valid_5 = f8_uop_valid[5] & ~dispatch_stall;
+    assign iq_dispatch_valid_6 = f8_uop_valid[6] & ~dispatch_stall;
+    assign iq_dispatch_valid_7 = f8_uop_valid[7] & ~dispatch_stall;
+
+    assign iq_opcode_0 = opcode[0];
+    assign iq_opcode_1 = opcode[1];
+    assign iq_opcode_2 = opcode[2];
+    assign iq_opcode_3 = opcode[3];
+    assign iq_opcode_4 = opcode[4];
+    assign iq_opcode_5 = opcode[5];
+    assign iq_opcode_6 = opcode[6];
+    assign iq_opcode_7 = opcode[7];
+
+    assign iq_ps1_0 = ps1[0]; assign iq_ps1_1 = ps1[1];
+    assign iq_ps1_2 = ps1[2]; assign iq_ps1_3 = ps1[3];
+    assign iq_ps1_4 = ps1[4]; assign iq_ps1_5 = ps1[5];
+    assign iq_ps1_6 = ps1[6]; assign iq_ps1_7 = ps1[7];
+
+    assign iq_ps2_0 = ps2[0]; assign iq_ps2_1 = ps2[1];
+    assign iq_ps2_2 = ps2[2]; assign iq_ps2_3 = ps2[3];
+    assign iq_ps2_4 = ps2[4]; assign iq_ps2_5 = ps2[5];
+    assign iq_ps2_6 = ps2[6]; assign iq_ps2_7 = ps2[7];
+
+    assign iq_pd_0 = pd[0]; assign iq_pd_1 = pd[1];
+    assign iq_pd_2 = pd[2]; assign iq_pd_3 = pd[3];
+    assign iq_pd_4 = pd[4]; assign iq_pd_5 = pd[5];
+    assign iq_pd_6 = pd[6]; assign iq_pd_7 = pd[7];
+
+    assign iq_rob_0 = rob_idx[0]; assign iq_rob_1 = rob_idx[1];
+    assign iq_rob_2 = rob_idx[2]; assign iq_rob_3 = rob_idx[3];
+    assign iq_rob_4 = rob_idx[4]; assign iq_rob_5 = rob_idx[5];
+    assign iq_rob_6 = rob_idx[6]; assign iq_rob_7 = rob_idx[7];
+
+    assign iq_eu_0 = eu[0]; assign iq_eu_1 = eu[1];
+    assign iq_eu_2 = eu[2]; assign iq_eu_3 = eu[3];
+    assign iq_eu_4 = eu[4]; assign iq_eu_5 = eu[5];
+    assign iq_eu_6 = eu[6]; assign iq_eu_7 = eu[7];
+
+    // ROB write (metadata for each uop)
+    wire [63:0] uop_pc[7:0];
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign uop_pc[i] = f8_pc + (i * 64'd4);
+    end endgenerate
+
+    assign rob_write_valid_0 = f8_uop_valid[0] & ~dispatch_stall;
+    assign rob_write_valid_1 = f8_uop_valid[1] & ~dispatch_stall;
+    assign rob_write_valid_2 = f8_uop_valid[2] & ~dispatch_stall;
+    assign rob_write_valid_3 = f8_uop_valid[3] & ~dispatch_stall;
+    assign rob_write_valid_4 = f8_uop_valid[4] & ~dispatch_stall;
+    assign rob_write_valid_5 = f8_uop_valid[5] & ~dispatch_stall;
+    assign rob_write_valid_6 = f8_uop_valid[6] & ~dispatch_stall;
+    assign rob_write_valid_7 = f8_uop_valid[7] & ~dispatch_stall;
+
+    assign rob_pc_0 = uop_pc[0]; assign rob_pc_1 = uop_pc[1];
+    assign rob_pc_2 = uop_pc[2]; assign rob_pc_3 = uop_pc[3];
+    assign rob_pc_4 = uop_pc[4]; assign rob_pc_5 = uop_pc[5];
+    assign rob_pc_6 = uop_pc[6]; assign rob_pc_7 = uop_pc[7];
+
+    assign rob_rd_arch_0 = arch_rd[0]; assign rob_rd_arch_1 = arch_rd[1];
+    assign rob_rd_arch_2 = arch_rd[2]; assign rob_rd_arch_3 = arch_rd[3];
+    assign rob_rd_arch_4 = arch_rd[4]; assign rob_rd_arch_5 = arch_rd[5];
+    assign rob_rd_arch_6 = arch_rd[6]; assign rob_rd_arch_7 = arch_rd[7];
+
+    assign rob_rd_phys_0 = pd[0]; assign rob_rd_phys_1 = pd[1];
+    assign rob_rd_phys_2 = pd[2]; assign rob_rd_phys_3 = pd[3];
+    assign rob_rd_phys_4 = pd[4]; assign rob_rd_phys_5 = pd[5];
+    assign rob_rd_phys_6 = pd[6]; assign rob_rd_phys_7 = pd[7];
+
+    assign rob_rd_old_0 = pd_old[0]; assign rob_rd_old_1 = pd_old[1];
+    assign rob_rd_old_2 = pd_old[2]; assign rob_rd_old_3 = pd_old[3];
+    assign rob_rd_old_4 = pd_old[4]; assign rob_rd_old_5 = pd_old[5];
+    assign rob_rd_old_6 = pd_old[6]; assign rob_rd_old_7 = pd_old[7];
+
+    assign rob_is_store_0 = is_store[0]; assign rob_is_store_1 = is_store[1];
+    assign rob_is_store_2 = is_store[2]; assign rob_is_store_3 = is_store[3];
+    assign rob_is_store_4 = is_store[4]; assign rob_is_store_5 = is_store[5];
+    assign rob_is_store_6 = is_store[6]; assign rob_is_store_7 = is_store[7];
+
+    assign rob_is_branch_0 = is_branch[0]; assign rob_is_branch_1 = is_branch[1];
+    assign rob_is_branch_2 = is_branch[2]; assign rob_is_branch_3 = is_branch[3];
+    assign rob_is_branch_4 = is_branch[4]; assign rob_is_branch_5 = is_branch[5];
+    assign rob_is_branch_6 = is_branch[6]; assign rob_is_branch_7 = is_branch[7];
+
+    // Load Queue allocation (up to 4 loads)
+    // Find first 4 loads in the bundle
+    wire [7:0] load_mask = {is_load[7] & f8_uop_valid[7], is_load[6] & f8_uop_valid[6],
+                            is_load[5] & f8_uop_valid[5], is_load[4] & f8_uop_valid[4],
+                            is_load[3] & f8_uop_valid[3], is_load[2] & f8_uop_valid[2],
+                            is_load[1] & f8_uop_valid[1], is_load[0] & f8_uop_valid[0]};
+
+    // Priority encode first 4 loads
+    wire [2:0] load_idx_0, load_idx_1, load_idx_2, load_idx_3;
+    wire load_found_0, load_found_1, load_found_2, load_found_3;
+
+    // First load
+    assign load_found_0 = |load_mask;
+    assign load_idx_0 = load_mask[0] ? 3'd0 :
+                        load_mask[1] ? 3'd1 :
+                        load_mask[2] ? 3'd2 :
+                        load_mask[3] ? 3'd3 :
+                        load_mask[4] ? 3'd4 :
+                        load_mask[5] ? 3'd5 :
+                        load_mask[6] ? 3'd6 :
+                        load_mask[7] ? 3'd7 : 3'd0;
+
+    // Mask out first load
+    wire [7:0] load_mask_1 = load_mask & ~(8'd1 << load_idx_0);
+    assign load_found_1 = |load_mask_1;
+    assign load_idx_1 = load_mask_1[0] ? 3'd0 :
+                        load_mask_1[1] ? 3'd1 :
+                        load_mask_1[2] ? 3'd2 :
+                        load_mask_1[3] ? 3'd3 :
+                        load_mask_1[4] ? 3'd4 :
+                        load_mask_1[5] ? 3'd5 :
+                        load_mask_1[6] ? 3'd6 :
+                        load_mask_1[7] ? 3'd7 : 3'd0;
+
+    wire [7:0] load_mask_2 = load_mask_1 & ~(8'd1 << load_idx_1);
+    assign load_found_2 = |load_mask_2;
+    assign load_idx_2 = load_mask_2[0] ? 3'd0 :
+                        load_mask_2[1] ? 3'd1 :
+                        load_mask_2[2] ? 3'd2 :
+                        load_mask_2[3] ? 3'd3 :
+                        load_mask_2[4] ? 3'd4 :
+                        load_mask_2[5] ? 3'd5 :
+                        load_mask_2[6] ? 3'd6 :
+                        load_mask_2[7] ? 3'd7 : 3'd0;
+
+    wire [7:0] load_mask_3 = load_mask_2 & ~(8'd1 << load_idx_2);
+    assign load_found_3 = |load_mask_3;
+    assign load_idx_3 = load_mask_3[0] ? 3'd0 :
+                        load_mask_3[1] ? 3'd1 :
+                        load_mask_3[2] ? 3'd2 :
+                        load_mask_3[3] ? 3'd3 :
+                        load_mask_3[4] ? 3'd4 :
+                        load_mask_3[5] ? 3'd5 :
+                        load_mask_3[6] ? 3'd6 :
+                        load_mask_3[7] ? 3'd7 : 3'd0;
+
+    assign lq_alloc_count = dispatch_stall ? 4'd0 : {1'b0, load_count};
+    assign lq_alloc_valid_0 = load_found_0 & ~dispatch_stall;
+    assign lq_alloc_valid_1 = load_found_1 & ~dispatch_stall;
+    assign lq_alloc_valid_2 = load_found_2 & ~dispatch_stall;
+    assign lq_alloc_valid_3 = load_found_3 & ~dispatch_stall;
+    assign lq_rob_idx_0 = rob_idx[load_idx_0];
+    assign lq_rob_idx_1 = rob_idx[load_idx_1];
+    assign lq_rob_idx_2 = rob_idx[load_idx_2];
+    assign lq_rob_idx_3 = rob_idx[load_idx_3];
+    assign lq_dest_phys_0 = pd[load_idx_0];
+    assign lq_dest_phys_1 = pd[load_idx_1];
+    assign lq_dest_phys_2 = pd[load_idx_2];
+    assign lq_dest_phys_3 = pd[load_idx_3];
+
+    // Store Queue allocation (similar to LQ)
+    wire [7:0] store_mask = {is_store[7] & f8_uop_valid[7], is_store[6] & f8_uop_valid[6],
+                             is_store[5] & f8_uop_valid[5], is_store[4] & f8_uop_valid[4],
+                             is_store[3] & f8_uop_valid[3], is_store[2] & f8_uop_valid[2],
+                             is_store[1] & f8_uop_valid[1], is_store[0] & f8_uop_valid[0]};
+
+    wire [2:0] store_idx_0, store_idx_1, store_idx_2, store_idx_3;
+    wire store_found_0, store_found_1, store_found_2, store_found_3;
+
+    assign store_found_0 = |store_mask;
+    assign store_idx_0 = store_mask[0] ? 3'd0 :
+                         store_mask[1] ? 3'd1 :
+                         store_mask[2] ? 3'd2 :
+                         store_mask[3] ? 3'd3 :
+                         store_mask[4] ? 3'd4 :
+                         store_mask[5] ? 3'd5 :
+                         store_mask[6] ? 3'd6 :
+                         store_mask[7] ? 3'd7 : 3'd0;
+
+    wire [7:0] store_mask_1 = store_mask & ~(8'd1 << store_idx_0);
+    assign store_found_1 = |store_mask_1;
+    assign store_idx_1 = store_mask_1[0] ? 3'd0 :
+                         store_mask_1[1] ? 3'd1 :
+                         store_mask_1[2] ? 3'd2 :
+                         store_mask_1[3] ? 3'd3 :
+                         store_mask_1[4] ? 3'd4 :
+                         store_mask_1[5] ? 3'd5 :
+                         store_mask_1[6] ? 3'd6 :
+                         store_mask_1[7] ? 3'd7 : 3'd0;
+
+    wire [7:0] store_mask_2 = store_mask_1 & ~(8'd1 << store_idx_1);
+    assign store_found_2 = |store_mask_2;
+    assign store_idx_2 = store_mask_2[0] ? 3'd0 :
+                         store_mask_2[1] ? 3'd1 :
+                         store_mask_2[2] ? 3'd2 :
+                         store_mask_2[3] ? 3'd3 :
+                         store_mask_2[4] ? 3'd4 :
+                         store_mask_2[5] ? 3'd5 :
+                         store_mask_2[6] ? 3'd6 :
+                         store_mask_2[7] ? 3'd7 : 3'd0;
+
+    wire [7:0] store_mask_3 = store_mask_2 & ~(8'd1 << store_idx_2);
+    assign store_found_3 = |store_mask_3;
+    assign store_idx_3 = store_mask_3[0] ? 3'd0 :
+                         store_mask_3[1] ? 3'd1 :
+                         store_mask_3[2] ? 3'd2 :
+                         store_mask_3[3] ? 3'd3 :
+                         store_mask_3[4] ? 3'd4 :
+                         store_mask_3[5] ? 3'd5 :
+                         store_mask_3[6] ? 3'd6 :
+                         store_mask_3[7] ? 3'd7 : 3'd0;
+
+    assign sq_alloc_count = dispatch_stall ? 4'd0 : {1'b0, store_count};
+    assign sq_alloc_valid_0 = store_found_0 & ~dispatch_stall;
+    assign sq_alloc_valid_1 = store_found_1 & ~dispatch_stall;
+    assign sq_alloc_valid_2 = store_found_2 & ~dispatch_stall;
+    assign sq_alloc_valid_3 = store_found_3 & ~dispatch_stall;
+    assign sq_rob_idx_0 = rob_idx[store_idx_0];
+    assign sq_rob_idx_1 = rob_idx[store_idx_1];
+    assign sq_rob_idx_2 = rob_idx[store_idx_2];
+    assign sq_rob_idx_3 = rob_idx[store_idx_3];
+    assign sq_data_phys_0 = ps2[store_idx_0];  // Store data from rs2
+    assign sq_data_phys_1 = ps2[store_idx_1];
+    assign sq_data_phys_2 = ps2[store_idx_2];
+    assign sq_data_phys_3 = ps2[store_idx_3];
+endmodule
+
+// Wrapper module for cpu_core.igdl compatibility
+module dispatch_stage(
+    input clk,
+    input rst,
+    input stall,
+    input thread_id,
+    input [1599:0] rename_uops,
+    input [7:0] rename_uop_valid,
+    input [63:0] rename_pc,
+    input rename_valid,
+    input [55:0] rename_prs1,
+    input [55:0] rename_prs2,
+    input [55:0] rename_prd,
+    output [7:0] dispatch_valid,
+    output [1599:0] dispatch_uops,
+    output [55:0] dispatch_prs1,
+    output [55:0] dispatch_prs2,
+    output [55:0] dispatch_prd,
+    output [63:0] dispatch_rob_idx,
+    output [7:0] rob_alloc_valid,
+    input [63:0] rob_alloc_idx,
+    input rob_full,
+    output [1:0] lq_alloc_valid,
+    input [13:0] lq_alloc_idx,
+    input lq_full,
+    output sq_alloc_valid,
+    input [6:0] sq_alloc_idx,
+    input sq_full,
+    input flush
+);
+    // Extend 56-bit to 72-bit for internal use
+    wire [71:0] f8_ps1 = {16'b0, rename_prs1};
+    wire [71:0] f8_ps2 = {16'b0, rename_prs2};
+    wire [71:0] f8_ps3 = 72'b0;
+    wire [71:0] f8_pd = {16'b0, rename_prd};
+    wire [71:0] f8_pd_old = 72'b0;
+
+    // Internal IQ dispatch signals
+    wire iq_dispatch_valid_0, iq_dispatch_valid_1, iq_dispatch_valid_2, iq_dispatch_valid_3;
+    wire iq_dispatch_valid_4, iq_dispatch_valid_5, iq_dispatch_valid_6, iq_dispatch_valid_7;
+    wire [6:0] iq_opcode_0, iq_opcode_1, iq_opcode_2, iq_opcode_3;
+    wire [6:0] iq_opcode_4, iq_opcode_5, iq_opcode_6, iq_opcode_7;
+    wire [8:0] iq_ps1_0, iq_ps1_1, iq_ps1_2, iq_ps1_3;
+    wire [8:0] iq_ps1_4, iq_ps1_5, iq_ps1_6, iq_ps1_7;
+    wire [8:0] iq_ps2_0, iq_ps2_1, iq_ps2_2, iq_ps2_3;
+    wire [8:0] iq_ps2_4, iq_ps2_5, iq_ps2_6, iq_ps2_7;
+    wire [8:0] iq_pd_0, iq_pd_1, iq_pd_2, iq_pd_3;
+    wire [8:0] iq_pd_4, iq_pd_5, iq_pd_6, iq_pd_7;
+    wire [7:0] iq_rob_0, iq_rob_1, iq_rob_2, iq_rob_3;
+    wire [7:0] iq_rob_4, iq_rob_5, iq_rob_6, iq_rob_7;
+    wire [3:0] iq_eu_0, iq_eu_1, iq_eu_2, iq_eu_3;
+    wire [3:0] iq_eu_4, iq_eu_5, iq_eu_6, iq_eu_7;
+
+    // Internal ROB write signals
+    wire rob_write_valid_0, rob_write_valid_1, rob_write_valid_2, rob_write_valid_3;
+    wire rob_write_valid_4, rob_write_valid_5, rob_write_valid_6, rob_write_valid_7;
+
+    // Internal LQ signals
+    wire [3:0] lq_alloc_count_internal;
+    wire lq_alloc_valid_0, lq_alloc_valid_1, lq_alloc_valid_2, lq_alloc_valid_3;
+    wire [7:0] lq_rob_idx_0, lq_rob_idx_1, lq_rob_idx_2, lq_rob_idx_3;
+    wire [8:0] lq_dest_phys_0, lq_dest_phys_1, lq_dest_phys_2, lq_dest_phys_3;
+
+    // Internal SQ signals
+    wire [3:0] sq_alloc_count_internal;
+    wire sq_alloc_valid_0, sq_alloc_valid_1, sq_alloc_valid_2, sq_alloc_valid_3;
+    wire [7:0] sq_rob_idx_0, sq_rob_idx_1, sq_rob_idx_2, sq_rob_idx_3;
+    wire [8:0] sq_data_phys_0, sq_data_phys_1, sq_data_phys_2, sq_data_phys_3;
+
+    wire dispatch_stall_internal;
+
+    // Instantiate the actual dispatch stage
+    dispatch_stage_f9 dispatch_core(
+        .clk(clk),
+        .rst(rst),
+        .stall(stall | flush),
+        .thread_id(thread_id),
+        .f8_uops(rename_uops),
+        .f8_uop_valid(rename_uop_valid),
+        .f8_pc(rename_pc),
+        .f8_valid(rename_valid),
+        .f8_has_branch(1'b0),
+        .f8_branch_idx(3'b0),
+        .f8_predicted_taken(1'b0),
+        .f8_predicted_target(64'b0),
+        .f8_ps1(f8_ps1),
+        .f8_ps2(f8_ps2),
+        .f8_ps3(f8_ps3),
+        .f8_pd(f8_pd),
+        .f8_pd_old(f8_pd_old),
+        .f8_rob_idx(rob_alloc_idx),
+        .iq_dispatch_valid_0(iq_dispatch_valid_0), .iq_dispatch_valid_1(iq_dispatch_valid_1),
+        .iq_dispatch_valid_2(iq_dispatch_valid_2), .iq_dispatch_valid_3(iq_dispatch_valid_3),
+        .iq_dispatch_valid_4(iq_dispatch_valid_4), .iq_dispatch_valid_5(iq_dispatch_valid_5),
+        .iq_dispatch_valid_6(iq_dispatch_valid_6), .iq_dispatch_valid_7(iq_dispatch_valid_7),
+        .iq_opcode_0(iq_opcode_0), .iq_opcode_1(iq_opcode_1),
+        .iq_opcode_2(iq_opcode_2), .iq_opcode_3(iq_opcode_3),
+        .iq_opcode_4(iq_opcode_4), .iq_opcode_5(iq_opcode_5),
+        .iq_opcode_6(iq_opcode_6), .iq_opcode_7(iq_opcode_7),
+        .iq_ps1_0(iq_ps1_0), .iq_ps1_1(iq_ps1_1), .iq_ps1_2(iq_ps1_2), .iq_ps1_3(iq_ps1_3),
+        .iq_ps1_4(iq_ps1_4), .iq_ps1_5(iq_ps1_5), .iq_ps1_6(iq_ps1_6), .iq_ps1_7(iq_ps1_7),
+        .iq_ps2_0(iq_ps2_0), .iq_ps2_1(iq_ps2_1), .iq_ps2_2(iq_ps2_2), .iq_ps2_3(iq_ps2_3),
+        .iq_ps2_4(iq_ps2_4), .iq_ps2_5(iq_ps2_5), .iq_ps2_6(iq_ps2_6), .iq_ps2_7(iq_ps2_7),
+        .iq_pd_0(iq_pd_0), .iq_pd_1(iq_pd_1), .iq_pd_2(iq_pd_2), .iq_pd_3(iq_pd_3),
+        .iq_pd_4(iq_pd_4), .iq_pd_5(iq_pd_5), .iq_pd_6(iq_pd_6), .iq_pd_7(iq_pd_7),
+        .iq_rob_0(iq_rob_0), .iq_rob_1(iq_rob_1), .iq_rob_2(iq_rob_2), .iq_rob_3(iq_rob_3),
+        .iq_rob_4(iq_rob_4), .iq_rob_5(iq_rob_5), .iq_rob_6(iq_rob_6), .iq_rob_7(iq_rob_7),
+        .iq_eu_0(iq_eu_0), .iq_eu_1(iq_eu_1), .iq_eu_2(iq_eu_2), .iq_eu_3(iq_eu_3),
+        .iq_eu_4(iq_eu_4), .iq_eu_5(iq_eu_5), .iq_eu_6(iq_eu_6), .iq_eu_7(iq_eu_7),
+        .iq_full(1'b0),
+        .rob_write_valid_0(rob_write_valid_0), .rob_write_valid_1(rob_write_valid_1),
+        .rob_write_valid_2(rob_write_valid_2), .rob_write_valid_3(rob_write_valid_3),
+        .rob_write_valid_4(rob_write_valid_4), .rob_write_valid_5(rob_write_valid_5),
+        .rob_write_valid_6(rob_write_valid_6), .rob_write_valid_7(rob_write_valid_7),
+        .rob_pc_0(), .rob_pc_1(), .rob_pc_2(), .rob_pc_3(),
+        .rob_pc_4(), .rob_pc_5(), .rob_pc_6(), .rob_pc_7(),
+        .rob_rd_arch_0(), .rob_rd_arch_1(), .rob_rd_arch_2(), .rob_rd_arch_3(),
+        .rob_rd_arch_4(), .rob_rd_arch_5(), .rob_rd_arch_6(), .rob_rd_arch_7(),
+        .rob_rd_phys_0(), .rob_rd_phys_1(), .rob_rd_phys_2(), .rob_rd_phys_3(),
+        .rob_rd_phys_4(), .rob_rd_phys_5(), .rob_rd_phys_6(), .rob_rd_phys_7(),
+        .rob_rd_old_0(), .rob_rd_old_1(), .rob_rd_old_2(), .rob_rd_old_3(),
+        .rob_rd_old_4(), .rob_rd_old_5(), .rob_rd_old_6(), .rob_rd_old_7(),
+        .rob_is_store_0(), .rob_is_store_1(), .rob_is_store_2(), .rob_is_store_3(),
+        .rob_is_store_4(), .rob_is_store_5(), .rob_is_store_6(), .rob_is_store_7(),
+        .rob_is_branch_0(), .rob_is_branch_1(), .rob_is_branch_2(), .rob_is_branch_3(),
+        .rob_is_branch_4(), .rob_is_branch_5(), .rob_is_branch_6(), .rob_is_branch_7(),
+        .lq_alloc_count(lq_alloc_count_internal),
+        .lq_alloc_valid_0(lq_alloc_valid_0), .lq_alloc_valid_1(lq_alloc_valid_1),
+        .lq_alloc_valid_2(lq_alloc_valid_2), .lq_alloc_valid_3(lq_alloc_valid_3),
+        .lq_rob_idx_0(lq_rob_idx_0), .lq_rob_idx_1(lq_rob_idx_1),
+        .lq_rob_idx_2(lq_rob_idx_2), .lq_rob_idx_3(lq_rob_idx_3),
+        .lq_dest_phys_0(lq_dest_phys_0), .lq_dest_phys_1(lq_dest_phys_1),
+        .lq_dest_phys_2(lq_dest_phys_2), .lq_dest_phys_3(lq_dest_phys_3),
+        .lq_full(lq_full),
+        .sq_alloc_count(sq_alloc_count_internal),
+        .sq_alloc_valid_0(sq_alloc_valid_0), .sq_alloc_valid_1(sq_alloc_valid_1),
+        .sq_alloc_valid_2(sq_alloc_valid_2), .sq_alloc_valid_3(sq_alloc_valid_3),
+        .sq_rob_idx_0(sq_rob_idx_0), .sq_rob_idx_1(sq_rob_idx_1),
+        .sq_rob_idx_2(sq_rob_idx_2), .sq_rob_idx_3(sq_rob_idx_3),
+        .sq_data_phys_0(sq_data_phys_0), .sq_data_phys_1(sq_data_phys_1),
+        .sq_data_phys_2(sq_data_phys_2), .sq_data_phys_3(sq_data_phys_3),
+        .sq_full(sq_full),
+        .dispatch_stall(dispatch_stall_internal)
+    );
+
+    // Map outputs
+    assign dispatch_valid = {iq_dispatch_valid_7, iq_dispatch_valid_6, iq_dispatch_valid_5, iq_dispatch_valid_4,
+                             iq_dispatch_valid_3, iq_dispatch_valid_2, iq_dispatch_valid_1, iq_dispatch_valid_0};
+    assign dispatch_uops = rename_uops;
+    assign dispatch_prs1 = {iq_ps1_7[6:0], iq_ps1_6[6:0], iq_ps1_5[6:0], iq_ps1_4[6:0],
+                            iq_ps1_3[6:0], iq_ps1_2[6:0], iq_ps1_1[6:0], iq_ps1_0[6:0]};
+    assign dispatch_prs2 = {iq_ps2_7[6:0], iq_ps2_6[6:0], iq_ps2_5[6:0], iq_ps2_4[6:0],
+                            iq_ps2_3[6:0], iq_ps2_2[6:0], iq_ps2_1[6:0], iq_ps2_0[6:0]};
+    assign dispatch_prd = {iq_pd_7[6:0], iq_pd_6[6:0], iq_pd_5[6:0], iq_pd_4[6:0],
+                           iq_pd_3[6:0], iq_pd_2[6:0], iq_pd_1[6:0], iq_pd_0[6:0]};
+    assign dispatch_rob_idx = {iq_rob_7, iq_rob_6, iq_rob_5, iq_rob_4,
+                               iq_rob_3, iq_rob_2, iq_rob_1, iq_rob_0};
+
+    // ROB allocation
+    assign rob_alloc_valid = {rob_write_valid_7, rob_write_valid_6, rob_write_valid_5, rob_write_valid_4,
+                              rob_write_valid_3, rob_write_valid_2, rob_write_valid_1, rob_write_valid_0};
+
+    // Load/store queue allocation
+    assign lq_alloc_valid = {lq_alloc_valid_1, lq_alloc_valid_0};
+    assign sq_alloc_valid = sq_alloc_valid_0;
+endmodule

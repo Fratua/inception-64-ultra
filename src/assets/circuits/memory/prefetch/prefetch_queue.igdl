@@ -1,0 +1,249 @@
+// ABOUTME: Hardware prefetcher request queue per spec Section 5.5.
+// ABOUTME: 32-entry prefetch buffer with duplicate detection, ~10K gates.
+
+// Prefetch queue entry
+module prefetch_queue_entry(
+    input clk,
+    input rst,
+
+    output valid,
+    output [63:0] addr,
+    output [1:0] source,        // 00=stream, 01=stride
+    output [2:0] priority,      // Higher = more urgent
+    output pending,             // Request sent, waiting for response
+    output complete,            // Data received
+
+    input allocate,
+    input [63:0] alloc_addr,
+    input [1:0] alloc_source,
+    input [2:0] alloc_priority,
+
+    input mark_pending,
+    input mark_complete,
+    input deallocate,
+
+    // Address match (for duplicate detection)
+    input [63:0] match_addr,
+    output addr_match
+);
+    wire valid_reg;
+    wire next_valid = deallocate ? 1'b0 : (allocate | valid_reg);
+    dff v_ff(.d(next_valid), .clk(clk), .q(valid_reg), .qn());
+    assign valid = valid_reg;
+
+    wire [63:0] addr_reg;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d = allocate ? alloc_addr[bit] : addr_reg[bit];
+        dff a_ff(.d(d), .clk(clk), .q(addr_reg[bit]), .qn());
+    end endgenerate
+    assign addr = addr_reg;
+
+    wire [1:0] source_reg;
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        wire d = allocate ? alloc_source[bit] : source_reg[bit];
+        dff s_ff(.d(d), .clk(clk), .q(source_reg[bit]), .qn());
+    end endgenerate
+    assign source = source_reg;
+
+    wire [2:0] priority_reg;
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        wire d = allocate ? alloc_priority[bit] : priority_reg[bit];
+        dff p_ff(.d(d), .clk(clk), .q(priority_reg[bit]), .qn());
+    end endgenerate
+    assign priority = priority_reg;
+
+    wire pending_reg;
+    wire next_pending = deallocate ? 1'b0 :
+                       mark_pending ? 1'b1 :
+                       pending_reg;
+    dff pnd_ff(.d(next_pending), .clk(clk), .q(pending_reg), .qn());
+    assign pending = pending_reg;
+
+    wire complete_reg;
+    wire next_complete = deallocate ? 1'b0 :
+                        mark_complete ? 1'b1 :
+                        complete_reg;
+    dff cmp_ff(.d(next_complete), .clk(clk), .q(complete_reg), .qn());
+    assign complete = complete_reg;
+
+    // Address match (cache line granularity)
+    assign addr_match = valid_reg & (addr_reg[63:6] == match_addr[63:6]);
+endmodule
+
+// Prefetch queue (32 entries)
+module prefetch_queue(
+    input clk,
+    input rst,
+
+    // Enqueue interface
+    input enq_valid,
+    input [63:0] enq_addr,
+    input [1:0] enq_source,
+    input [2:0] enq_priority,
+    output enq_accepted,
+    output duplicate,
+
+    // Dequeue interface (to L2/L3)
+    output deq_valid,
+    output [63:0] deq_addr,
+    output [4:0] deq_idx,
+    input deq_ack,
+
+    // Response interface
+    input resp_valid,
+    input [4:0] resp_idx,
+
+    // Demand hit (cancel prefetch if demand request arrives)
+    input demand_valid,
+    input [63:0] demand_addr,
+    output demand_hit,
+
+    // Status
+    output [5:0] occupancy,
+    output full
+);
+    wire [31:0] valid_bits;
+    wire [63:0] addrs[31:0];
+    wire [1:0] sources[31:0];
+    wire [2:0] priorities[31:0];
+    wire [31:0] pending_bits;
+    wire [31:0] complete_bits;
+    wire [31:0] addr_matches;
+
+    // Duplicate detection
+    generate for (i = 0; i < 32; i = i + 1) begin
+        wire match;
+        prefetch_queue_entry entry(
+            .clk(clk),
+            .rst(rst),
+            .valid(valid_bits[i]),
+            .addr(addrs[i]),
+            .source(sources[i]),
+            .priority(priorities[i]),
+            .pending(pending_bits[i]),
+            .complete(complete_bits[i]),
+            .allocate(alloc_entry[i]),
+            .alloc_addr(enq_addr),
+            .alloc_source(enq_source),
+            .alloc_priority(enq_priority),
+            .mark_pending(deq_ack & (deq_sel_idx == i)),
+            .mark_complete(resp_valid & (resp_idx == i)),
+            .deallocate(dealloc_entry[i]),
+            .match_addr(enq_addr),
+            .addr_match(match)
+        );
+        assign addr_matches[i] = match;
+    end endgenerate
+
+    assign duplicate = |addr_matches;
+
+    // Find free entry
+    wire has_free = ~(&valid_bits);
+    wire [4:0] free_idx = ~valid_bits[0] ? 5'd0 : ~valid_bits[1] ? 5'd1 :
+                         ~valid_bits[2] ? 5'd2 : ~valid_bits[3] ? 5'd3 :
+                         ~valid_bits[4] ? 5'd4 : ~valid_bits[5] ? 5'd5 :
+                         ~valid_bits[6] ? 5'd6 : ~valid_bits[7] ? 5'd7 :
+                         ~valid_bits[8] ? 5'd8 : ~valid_bits[9] ? 5'd9 :
+                         ~valid_bits[10] ? 5'd10 : ~valid_bits[11] ? 5'd11 :
+                         ~valid_bits[12] ? 5'd12 : ~valid_bits[13] ? 5'd13 :
+                         ~valid_bits[14] ? 5'd14 : ~valid_bits[15] ? 5'd15 :
+                         ~valid_bits[16] ? 5'd16 : ~valid_bits[17] ? 5'd17 :
+                         ~valid_bits[18] ? 5'd18 : ~valid_bits[19] ? 5'd19 :
+                         ~valid_bits[20] ? 5'd20 : ~valid_bits[21] ? 5'd21 :
+                         ~valid_bits[22] ? 5'd22 : ~valid_bits[23] ? 5'd23 :
+                         ~valid_bits[24] ? 5'd24 : ~valid_bits[25] ? 5'd25 :
+                         ~valid_bits[26] ? 5'd26 : ~valid_bits[27] ? 5'd27 :
+                         ~valid_bits[28] ? 5'd28 : ~valid_bits[29] ? 5'd29 :
+                         ~valid_bits[30] ? 5'd30 : 5'd31;
+
+    // Allocation
+    wire do_alloc = enq_valid & has_free & ~duplicate;
+    wire [31:0] alloc_entry;
+    generate for (i = 0; i < 32; i = i + 1) begin
+        assign alloc_entry[i] = do_alloc & (free_idx == i);
+    end endgenerate
+    assign enq_accepted = do_alloc;
+
+    // Selection for dequeue (highest priority non-pending entry)
+    wire [31:0] ready_mask = valid_bits & ~pending_bits & ~complete_bits;
+    wire has_ready = |ready_mask;
+
+    // Priority-based selection
+    wire [4:0] deq_sel_idx;
+    wire [2:0] max_pri[15:0];
+    wire [4:0] max_idx[15:0];
+
+    generate for (i = 0; i < 16; i = i + 1) begin
+        wire sel_first = ready_mask[i*2] & (priorities[i*2] >= priorities[i*2+1] | ~ready_mask[i*2+1]);
+        assign max_pri[i] = sel_first ? priorities[i*2] : priorities[i*2+1];
+        assign max_idx[i] = sel_first ? (i*2) : (i*2+1);
+    end endgenerate
+
+    wire [2:0] max_pri2[7:0];
+    wire [4:0] max_idx2[7:0];
+    generate for (i = 0; i < 8; i = i + 1) begin
+        wire sel_first = (max_pri[i*2] >= max_pri[i*2+1]);
+        assign max_pri2[i] = sel_first ? max_pri[i*2] : max_pri[i*2+1];
+        assign max_idx2[i] = sel_first ? max_idx[i*2] : max_idx[i*2+1];
+    end endgenerate
+
+    wire [2:0] max_pri3[3:0];
+    wire [4:0] max_idx3[3:0];
+    generate for (i = 0; i < 4; i = i + 1) begin
+        wire sel_first = (max_pri2[i*2] >= max_pri2[i*2+1]);
+        assign max_pri3[i] = sel_first ? max_pri2[i*2] : max_pri2[i*2+1];
+        assign max_idx3[i] = sel_first ? max_idx2[i*2] : max_idx2[i*2+1];
+    end endgenerate
+
+    wire [2:0] max_pri4[1:0];
+    wire [4:0] max_idx4[1:0];
+    generate for (i = 0; i < 2; i = i + 1) begin
+        wire sel_first = (max_pri3[i*2] >= max_pri3[i*2+1]);
+        assign max_pri4[i] = sel_first ? max_pri3[i*2] : max_pri3[i*2+1];
+        assign max_idx4[i] = sel_first ? max_idx3[i*2] : max_idx3[i*2+1];
+    end endgenerate
+
+    assign deq_sel_idx = (max_pri4[0] >= max_pri4[1]) ? max_idx4[0] : max_idx4[1];
+
+    assign deq_valid = has_ready;
+    assign deq_addr = addrs[deq_sel_idx];
+    assign deq_idx = deq_sel_idx;
+
+    // Demand hit detection and cancellation
+    wire [31:0] demand_matches;
+    generate for (i = 0; i < 32; i = i + 1) begin
+        assign demand_matches[i] = valid_bits[i] & (addrs[i][63:6] == demand_addr[63:6]);
+    end endgenerate
+
+    assign demand_hit = demand_valid & (|demand_matches);
+
+    // Deallocation (on complete or demand hit)
+    wire [31:0] dealloc_entry;
+    generate for (i = 0; i < 32; i = i + 1) begin
+        assign dealloc_entry[i] = (resp_valid & (resp_idx == i)) |
+                                  (demand_valid & demand_matches[i]);
+    end endgenerate
+
+    // Occupancy count
+    wire [5:0] pop_count;
+    wire [4:0] pc1[15:0];
+    generate for (i = 0; i < 16; i = i + 1) begin
+        assign pc1[i] = valid_bits[i*2] + valid_bits[i*2+1];
+    end endgenerate
+    wire [4:0] pc2[7:0];
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign pc2[i] = pc1[i*2] + pc1[i*2+1];
+    end endgenerate
+    wire [4:0] pc3[3:0];
+    generate for (i = 0; i < 4; i = i + 1) begin
+        assign pc3[i] = pc2[i*2] + pc2[i*2+1];
+    end endgenerate
+    wire [5:0] pc4[1:0];
+    generate for (i = 0; i < 2; i = i + 1) begin
+        assign pc4[i] = pc3[i*2] + pc3[i*2+1];
+    end endgenerate
+    assign pop_count = pc4[0] + pc4[1];
+
+    assign occupancy = pop_count;
+    assign full = (pop_count >= 6'd30);  // Leave 2 entries for high priority
+endmodule

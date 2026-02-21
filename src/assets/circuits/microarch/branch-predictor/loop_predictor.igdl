@@ -1,0 +1,200 @@
+// ABOUTME: Loop predictor for counted loop detection per spec Section 4.3.1.
+// ABOUTME: 128 entries, detects and predicts loop iterations, ~15K gates.
+
+// Loop predictor entry
+// - valid: entry is valid
+// - tag: partial PC tag (12 bits)
+// - count: current iteration count (10 bits, up to 1024 iterations)
+// - limit: detected loop limit (10 bits)
+// - confidence: confidence level (3 bits)
+module loop_entry(
+    input clk,
+    input rst,
+
+    // Read interface
+    output valid,
+    output [11:0] tag,
+    output [9:0] count,
+    output [9:0] limit,
+    output [2:0] confidence,
+
+    // Write interface
+    input write_en,
+    input [11:0] write_tag,
+    input [9:0] write_count,
+    input [9:0] write_limit,
+    input [2:0] write_confidence,
+
+    // Update interface
+    input update_count_en,
+    input [9:0] new_count,
+    input update_confidence_en,
+    input confidence_inc
+);
+    // Valid bit
+    wire valid_bit;
+    wire next_valid = write_en ? 1'b1 : valid_bit;
+    dff valid_ff(.d(next_valid), .clk(clk), .q(valid_bit), .qn());
+    assign valid = valid_bit;
+
+    // Tag (12 bits)
+    wire [11:0] stored_tag;
+    generate for (bit = 0; bit < 12; bit = bit + 1) begin
+        wire d_in = write_en ? write_tag[bit] : stored_tag[bit];
+        dff tag_ff(.d(d_in), .clk(clk), .q(stored_tag[bit]), .qn());
+    end endgenerate
+    assign tag = stored_tag;
+
+    // Count (10 bits)
+    wire [9:0] stored_count;
+    wire [9:0] next_count = write_en ? write_count :
+                           update_count_en ? new_count :
+                           stored_count;
+    generate for (bit = 0; bit < 10; bit = bit + 1) begin
+        dff count_ff(.d(next_count[bit]), .clk(clk), .q(stored_count[bit]), .qn());
+    end endgenerate
+    assign count = stored_count;
+
+    // Limit (10 bits)
+    wire [9:0] stored_limit;
+    generate for (bit = 0; bit < 10; bit = bit + 1) begin
+        wire d_in = write_en ? write_limit[bit] : stored_limit[bit];
+        dff limit_ff(.d(d_in), .clk(clk), .q(stored_limit[bit]), .qn());
+    end endgenerate
+    assign limit = stored_limit;
+
+    // Confidence (3-bit saturating)
+    wire [2:0] stored_conf;
+    wire [2:0] inc_conf = (stored_conf == 3'b111) ? 3'b111 : stored_conf + 1;
+    wire [2:0] dec_conf = (stored_conf == 3'b000) ? 3'b000 : stored_conf - 1;
+    wire [2:0] next_conf = write_en ? write_confidence :
+                          (update_confidence_en & confidence_inc) ? inc_conf :
+                          (update_confidence_en & ~confidence_inc) ? dec_conf :
+                          stored_conf;
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff conf_ff(.d(next_conf[bit]), .clk(clk), .q(stored_conf[bit]), .qn());
+    end endgenerate
+    assign confidence = stored_conf;
+endmodule
+
+// Loop predictor: 128 entries
+module loop_predictor(
+    input clk,
+    input rst,
+
+    // Prediction interface
+    input [63:0] pc,
+    output hit,
+    output prediction,           // Predict taken if count < limit
+    output [6:0] index_out,
+
+    // Update interface (called on branch resolution)
+    input update_en,
+    input [63:0] update_pc,
+    input update_taken,
+    input [6:0] update_index
+);
+    parameter TABLE_SIZE = 128;
+    parameter INDEX_BITS = 7;
+    parameter TAG_BITS = 12;
+
+    // Index and tag from PC
+    wire [6:0] pred_index = pc[8:2];
+    wire [11:0] pred_tag = pc[20:9];
+
+    wire [6:0] upd_index = update_pc[8:2];
+    wire [11:0] upd_tag = update_pc[20:9];
+
+    // Decoder for prediction access
+    wire [127:0] pred_sel;
+    decoder_7to128 pred_decoder(
+        .sel(pred_index),
+        .en(1'b1),
+        .out(pred_sel)
+    );
+
+    // Decoder for update access
+    wire [127:0] upd_sel;
+    decoder_7to128 upd_decoder(
+        .sel(update_index),
+        .en(update_en),
+        .out(upd_sel)
+    );
+
+    // Entry storage
+    wire valids[127:0];
+    wire [11:0] tags[127:0];
+    wire [9:0] counts[127:0];
+    wire [9:0] limits[127:0];
+    wire [2:0] confidences[127:0];
+
+    generate for (i = 0; i < TABLE_SIZE; i = i + 1) begin
+        // Compute new count for this entry
+        wire [9:0] curr_count = counts[i];
+        wire [9:0] curr_limit = limits[i];
+
+        // On taken branch: increment count
+        // On not taken: compare count with limit for learning
+        wire [9:0] new_count_val =
+            (upd_sel[i] & update_taken) ? curr_count + 1 :
+            (upd_sel[i] & ~update_taken) ? 10'b0 :  // Reset on loop exit
+            curr_count;
+
+        // Learn limit when branch exits loop
+        wire [9:0] new_limit_val = (upd_sel[i] & ~update_taken) ? curr_count : limits[i];
+
+        loop_entry entry(
+            .clk(clk),
+            .rst(rst),
+            .valid(valids[i]),
+            .tag(tags[i]),
+            .count(counts[i]),
+            .limit(limits[i]),
+            .confidence(confidences[i]),
+            .write_en(1'b0),
+            .write_tag(upd_tag),
+            .write_count(10'b0),
+            .write_limit(10'b0),
+            .write_confidence(3'b0),
+            .update_count_en(upd_sel[i]),
+            .new_count(new_count_val),
+            .update_confidence_en(upd_sel[i] & ~update_taken),
+            .confidence_inc(curr_count == curr_limit)  // Correct prediction increases confidence
+        );
+    end endgenerate
+
+    // Tag comparison and hit detection
+    wire [127:0] tag_matches;
+    generate for (i = 0; i < TABLE_SIZE; i = i + 1) begin
+        assign tag_matches[i] = valids[i] & (tags[i] == pred_tag) & pred_sel[i];
+    end endgenerate
+
+    assign hit = |tag_matches;
+
+    // Prediction: taken if count < limit (continue looping)
+    wire [127:0] predictions;
+    generate for (i = 0; i < TABLE_SIZE; i = i + 1) begin
+        // Predict taken if count hasn't reached limit yet
+        assign predictions[i] = tag_matches[i] & (counts[i] < limits[i]) & (confidences[i] >= 4);
+    end endgenerate
+
+    assign prediction = |predictions;
+    assign index_out = pred_index;
+endmodule
+
+// 7-to-128 decoder
+module decoder_7to128(input [6:0] sel, input en, output [127:0] out);
+    wire [31:0] groups[3:0];
+
+    // 4 groups of 32 outputs
+    generate for (i = 0; i < 4; i = i + 1) begin
+        wire group_en = en & (sel[6:5] == i);
+        decoder_5to32 dec(
+            .sel(sel[4:0]),
+            .en(group_en),
+            .out(groups[i])
+        );
+    end endgenerate
+
+    assign out = {groups[3], groups[2], groups[1], groups[0]};
+endmodule

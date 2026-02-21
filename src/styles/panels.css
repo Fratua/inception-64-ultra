@@ -1,0 +1,278 @@
+/* ABOUTME: Styles for UI panels (inspector, hierarchy, performance).
+   ABOUTME: Provides consistent panel headers, content areas, and tree views. */
+
+/* Generic panel structure */
+.panel {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  flex: 1;
+  min-height: 0;
+}
+
+.panel-header {
+  display: flex;
+  align-items: center;
+  padding: var(--spacing-sm) var(--spacing-md);
+  background: var(--bg-tertiary);
+  border-bottom: 1px solid var(--border-primary);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.panel-header .collapse-btn {
+  margin-right: var(--spacing-sm);
+  cursor: pointer;
+  transition: transform var(--transition-fast);
+}
+
+.panel-header .collapse-btn.collapsed {
+  transform: rotate(-90deg);
+}
+
+.panel-content {
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: var(--spacing-sm);
+}
+
+.panel-footer {
+  padding: var(--spacing-sm) var(--spacing-md);
+  background: var(--bg-tertiary);
+  border-top: 1px solid var(--border-primary);
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+/* Sidebar sections */
+.sidebar-section {
+  border-bottom: 1px solid var(--border-primary);
+}
+
+.sidebar-section:last-child {
+  border-bottom: none;
+}
+
+.sidebar-section.collapsed .panel-content {
+  display: none;
+}
+
+/* Tree view (for hierarchy browser) */
+.tree-view {
+  font-family: var(--font-family);
+  font-size: var(--font-size-sm);
+}
+
+.tree-item {
+  display: flex;
+  align-items: center;
+  padding: var(--spacing-xs) var(--spacing-sm);
+  cursor: pointer;
+  user-select: none;
+  border-radius: 3px;
+}
+
+.tree-item:hover {
+  background: var(--bg-hover);
+}
+
+.tree-item.selected {
+  background: var(--selection-bg);
+  color: var(--text-highlight);
+}
+
+.tree-item .expand-icon {
+  width: 16px;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-right: var(--spacing-xs);
+  flex-shrink: 0;
+}
+
+.tree-item .expand-icon svg {
+  width: 10px;
+  height: 10px;
+  fill: var(--text-secondary);
+  transition: transform var(--transition-fast);
+}
+
+.tree-item.expanded .expand-icon svg {
+  transform: rotate(90deg);
+}
+
+.tree-item .icon {
+  width: 16px;
+  height: 16px;
+  margin-right: var(--spacing-sm);
+  flex-shrink: 0;
+}
+
+.tree-item .label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-item .count {
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  margin-left: var(--spacing-sm);
+}
+
+.tree-children {
+  margin-left: 16px;
+}
+
+/* Inspector panel specific styles */
+.inspector-section {
+  margin-bottom: var(--spacing-md);
+}
+
+.inspector-section-title {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin-bottom: var(--spacing-sm);
+  padding-bottom: var(--spacing-xs);
+  border-bottom: 1px solid var(--border-primary);
+}
+
+.inspector-row {
+  display: flex;
+  align-items: center;
+  padding: var(--spacing-xs) 0;
+  font-size: var(--font-size-sm);
+}
+
+.inspector-label {
+  color: var(--text-secondary);
+  min-width: 80px;
+  flex-shrink: 0;
+}
+
+.inspector-value {
+  color: var(--text-primary);
+  font-family: var(--font-family-mono);
+  word-break: break-all;
+}
+
+.inspector-value.signal-low {
+  color: var(--signal-low);
+}
+
+.inspector-value.signal-high {
+  color: var(--signal-high);
+}
+
+.inspector-value.signal-highz {
+  color: var(--signal-highz);
+}
+
+.inspector-value.signal-unknown {
+  color: var(--signal-unknown);
+}
+
+/* Signal list (inputs/outputs in inspector) */
+.signal-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xs);
+}
+
+.signal-item {
+  display: flex;
+  align-items: center;
+  font-size: var(--font-size-sm);
+  font-family: var(--font-family-mono);
+}
+
+.signal-item .signal-name {
+  flex: 1;
+  color: var(--text-secondary);
+}
+
+.signal-item .signal-state {
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  margin-left: var(--spacing-sm);
+}
+
+.signal-item .signal-state.low {
+  background: var(--signal-low);
+}
+
+.signal-item .signal-state.high {
+  background: var(--signal-high);
+}
+
+.signal-item .signal-state.highz {
+  background: var(--signal-highz);
+}
+
+.signal-item .signal-state.unknown {
+  background: var(--signal-unknown);
+}
+
+/* Performance panel stats */
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
+  gap: var(--spacing-sm);
+}
+
+.stat-item {
+  background: var(--bg-tertiary);
+  padding: var(--spacing-sm);
+  border-radius: 4px;
+}
+
+.stat-label {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  text-transform: uppercase;
+  margin-bottom: var(--spacing-xs);
+}
+
+.stat-value {
+  font-size: var(--font-size-lg);
+  font-family: var(--font-family-mono);
+  color: var(--text-highlight);
+}
+
+.stat-unit {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  margin-left: var(--spacing-xs);
+}
+
+/* Empty state */
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: var(--spacing-xl);
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.empty-state .icon {
+  font-size: 32px;
+  margin-bottom: var(--spacing-sm);
+  opacity: 0.5;
+}
+
+.empty-state .message {
+  font-size: var(--font-size-sm);
+}

@@ -1,0 +1,240 @@
+// ABOUTME: L2 Unified Cache MSHR per spec Section 5.3.
+// ABOUTME: 32 entries for tracking outstanding misses to L3, ~60K gates.
+
+// L2 MSHR entry
+module l2_mshr_entry(
+    input clk,
+    input rst,
+
+    output valid,
+    output [1:0] state,        // 00=Free, 01=Pending, 10=Filling, 11=Complete
+    output [63:0] addr,
+    output [8:0] set_idx,
+    output [3:0] way,
+    output [1:0] source,       // 00=L1I, 01=L1D load, 10=L1D store
+    output [3:0] l1_mshr_idx,  // Original L1 MSHR for response routing
+
+    input allocate,
+    input [63:0] alloc_addr,
+    input [8:0] alloc_set,
+    input [3:0] alloc_way,
+    input [1:0] alloc_source,
+    input [3:0] alloc_l1_mshr,
+
+    input start_fill,
+    input fill_complete,
+    input deallocate
+);
+    wire [1:0] state_reg;
+    wire [1:0] next_state = deallocate ? 2'b00 :
+                           fill_complete ? 2'b11 :
+                           start_fill ? 2'b10 :
+                           allocate ? 2'b01 :
+                           state_reg;
+
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        dff state_ff(.d(next_state[bit]), .clk(clk), .q(state_reg[bit]), .qn());
+    end endgenerate
+
+    assign state = state_reg;
+    assign valid = (state_reg != 2'b00);
+
+    wire [63:0] addr_reg;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d = allocate ? alloc_addr[bit] : addr_reg[bit];
+        dff addr_ff(.d(d), .clk(clk), .q(addr_reg[bit]), .qn());
+    end endgenerate
+    assign addr = addr_reg;
+
+    wire [8:0] set_reg;
+    generate for (bit = 0; bit < 9; bit = bit + 1) begin
+        wire d = allocate ? alloc_set[bit] : set_reg[bit];
+        dff set_ff(.d(d), .clk(clk), .q(set_reg[bit]), .qn());
+    end endgenerate
+    assign set_idx = set_reg;
+
+    wire [3:0] way_reg;
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        wire d = allocate ? alloc_way[bit] : way_reg[bit];
+        dff way_ff(.d(d), .clk(clk), .q(way_reg[bit]), .qn());
+    end endgenerate
+    assign way = way_reg;
+
+    wire [1:0] source_reg;
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        wire d = allocate ? alloc_source[bit] : source_reg[bit];
+        dff src_ff(.d(d), .clk(clk), .q(source_reg[bit]), .qn());
+    end endgenerate
+    assign source = source_reg;
+
+    wire [3:0] l1_mshr_reg;
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        wire d = allocate ? alloc_l1_mshr[bit] : l1_mshr_reg[bit];
+        dff l1m_ff(.d(d), .clk(clk), .q(l1_mshr_reg[bit]), .qn());
+    end endgenerate
+    assign l1_mshr_idx = l1_mshr_reg;
+endmodule
+
+// Complete L2 MSHR (32 entries)
+module l2_mshr(
+    input clk,
+    input rst,
+
+    // Miss request
+    input miss_valid,
+    input [63:0] miss_addr,
+    input [8:0] miss_set,
+    input [3:0] miss_way,
+    input [1:0] miss_source,
+    input [3:0] miss_l1_mshr,
+
+    // Allocation result
+    output miss_accepted,
+    output miss_merged,
+    output [4:0] miss_mshr_idx,
+    output mshr_full,
+
+    // L3 request interface
+    output l3_req_valid,
+    output [63:0] l3_req_addr,
+    output [4:0] l3_req_mshr_idx,
+
+    // L3 response interface
+    input l3_resp_valid,
+    input [4:0] l3_resp_mshr_idx,
+    input l3_resp_start,
+    input l3_resp_complete,
+
+    // Fill complete
+    input fill_write_complete,
+    input [4:0] fill_mshr_idx,
+
+    // Entry state
+    output [31:0] entry_valid,
+    output [1:0] entry_source[31:0],
+    output [3:0] entry_l1_mshr[31:0],
+
+    input flush
+);
+    wire [31:0] valid_bits;
+    wire [1:0] states[31:0];
+    wire [63:0] addrs[31:0];
+    wire [8:0] sets[31:0];
+    wire [3:0] ways[31:0];
+    wire [1:0] sources[31:0];
+    wire [3:0] l1_mshrs[31:0];
+
+    // CAM lookup
+    wire [31:0] addr_match;
+    generate for (i = 0; i < 32; i = i + 1) begin
+        assign addr_match[i] = valid_bits[i] & (addrs[i][63:6] == miss_addr[63:6]);
+    end endgenerate
+
+    wire cam_hit = |addr_match;
+    wire [4:0] cam_idx;
+    assign cam_idx = addr_match[0] ? 5'd0 : addr_match[1] ? 5'd1 :
+                    addr_match[2] ? 5'd2 : addr_match[3] ? 5'd3 :
+                    addr_match[4] ? 5'd4 : addr_match[5] ? 5'd5 :
+                    addr_match[6] ? 5'd6 : addr_match[7] ? 5'd7 :
+                    addr_match[8] ? 5'd8 : addr_match[9] ? 5'd9 :
+                    addr_match[10] ? 5'd10 : addr_match[11] ? 5'd11 :
+                    addr_match[12] ? 5'd12 : addr_match[13] ? 5'd13 :
+                    addr_match[14] ? 5'd14 : addr_match[15] ? 5'd15 :
+                    addr_match[16] ? 5'd16 : addr_match[17] ? 5'd17 :
+                    addr_match[18] ? 5'd18 : addr_match[19] ? 5'd19 :
+                    addr_match[20] ? 5'd20 : addr_match[21] ? 5'd21 :
+                    addr_match[22] ? 5'd22 : addr_match[23] ? 5'd23 :
+                    addr_match[24] ? 5'd24 : addr_match[25] ? 5'd25 :
+                    addr_match[26] ? 5'd26 : addr_match[27] ? 5'd27 :
+                    addr_match[28] ? 5'd28 : addr_match[29] ? 5'd29 :
+                    addr_match[30] ? 5'd30 : 5'd31;
+
+    // Free entry
+    wire has_free = ~(&valid_bits);
+    wire [4:0] free_idx;
+    assign free_idx = ~valid_bits[0] ? 5'd0 : ~valid_bits[1] ? 5'd1 :
+                     ~valid_bits[2] ? 5'd2 : ~valid_bits[3] ? 5'd3 :
+                     ~valid_bits[4] ? 5'd4 : ~valid_bits[5] ? 5'd5 :
+                     ~valid_bits[6] ? 5'd6 : ~valid_bits[7] ? 5'd7 :
+                     ~valid_bits[8] ? 5'd8 : ~valid_bits[9] ? 5'd9 :
+                     ~valid_bits[10] ? 5'd10 : ~valid_bits[11] ? 5'd11 :
+                     ~valid_bits[12] ? 5'd12 : ~valid_bits[13] ? 5'd13 :
+                     ~valid_bits[14] ? 5'd14 : ~valid_bits[15] ? 5'd15 :
+                     ~valid_bits[16] ? 5'd16 : ~valid_bits[17] ? 5'd17 :
+                     ~valid_bits[18] ? 5'd18 : ~valid_bits[19] ? 5'd19 :
+                     ~valid_bits[20] ? 5'd20 : ~valid_bits[21] ? 5'd21 :
+                     ~valid_bits[22] ? 5'd22 : ~valid_bits[23] ? 5'd23 :
+                     ~valid_bits[24] ? 5'd24 : ~valid_bits[25] ? 5'd25 :
+                     ~valid_bits[26] ? 5'd26 : ~valid_bits[27] ? 5'd27 :
+                     ~valid_bits[28] ? 5'd28 : ~valid_bits[29] ? 5'd29 :
+                     ~valid_bits[30] ? 5'd30 : 5'd31;
+
+    wire do_allocate = miss_valid & ~cam_hit & has_free;
+    wire do_merge = miss_valid & cam_hit;
+
+    assign miss_accepted = do_allocate;
+    assign miss_merged = do_merge;
+    assign miss_mshr_idx = do_allocate ? free_idx : cam_idx;
+    assign mshr_full = ~has_free & ~cam_hit;
+
+    // Entry instantiation
+    generate for (i = 0; i < 32; i = i + 1) begin
+        wire entry_alloc = do_allocate & (free_idx == i);
+        wire entry_start = l3_resp_valid & l3_resp_start & (l3_resp_mshr_idx == i);
+        wire entry_complete = l3_resp_valid & l3_resp_complete & (l3_resp_mshr_idx == i);
+        wire entry_dealloc = fill_write_complete & (fill_mshr_idx == i);
+
+        l2_mshr_entry entry(
+            .clk(clk),
+            .rst(rst | flush),
+            .valid(valid_bits[i]),
+            .state(states[i]),
+            .addr(addrs[i]),
+            .set_idx(sets[i]),
+            .way(ways[i]),
+            .source(sources[i]),
+            .l1_mshr_idx(l1_mshrs[i]),
+            .allocate(entry_alloc),
+            .alloc_addr(miss_addr),
+            .alloc_set(miss_set),
+            .alloc_way(miss_way),
+            .alloc_source(miss_source),
+            .alloc_l1_mshr(miss_l1_mshr),
+            .start_fill(entry_start),
+            .fill_complete(entry_complete),
+            .deallocate(entry_dealloc)
+        );
+
+        assign entry_valid[i] = valid_bits[i];
+        assign entry_source[i] = sources[i];
+        assign entry_l1_mshr[i] = l1_mshrs[i];
+    end endgenerate
+
+    // L3 request generation
+    wire [31:0] pending_mask;
+    generate for (i = 0; i < 32; i = i + 1) begin
+        assign pending_mask[i] = valid_bits[i] & (states[i] == 2'b01);
+    end endgenerate
+
+    wire [4:0] req_idx;
+    assign req_idx = pending_mask[0] ? 5'd0 : pending_mask[1] ? 5'd1 :
+                    pending_mask[2] ? 5'd2 : pending_mask[3] ? 5'd3 :
+                    pending_mask[4] ? 5'd4 : pending_mask[5] ? 5'd5 :
+                    pending_mask[6] ? 5'd6 : pending_mask[7] ? 5'd7 :
+                    pending_mask[8] ? 5'd8 : pending_mask[9] ? 5'd9 :
+                    pending_mask[10] ? 5'd10 : pending_mask[11] ? 5'd11 :
+                    pending_mask[12] ? 5'd12 : pending_mask[13] ? 5'd13 :
+                    pending_mask[14] ? 5'd14 : pending_mask[15] ? 5'd15 :
+                    pending_mask[16] ? 5'd16 : pending_mask[17] ? 5'd17 :
+                    pending_mask[18] ? 5'd18 : pending_mask[19] ? 5'd19 :
+                    pending_mask[20] ? 5'd20 : pending_mask[21] ? 5'd21 :
+                    pending_mask[22] ? 5'd22 : pending_mask[23] ? 5'd23 :
+                    pending_mask[24] ? 5'd24 : pending_mask[25] ? 5'd25 :
+                    pending_mask[26] ? 5'd26 : pending_mask[27] ? 5'd27 :
+                    pending_mask[28] ? 5'd28 : pending_mask[29] ? 5'd29 :
+                    pending_mask[30] ? 5'd30 : 5'd31;
+
+    assign l3_req_valid = |pending_mask;
+    assign l3_req_addr = addrs[req_idx];
+    assign l3_req_mshr_idx = req_idx;
+endmodule

@@ -1,0 +1,548 @@
+// ABOUTME: Floating-point Division and Square Root unit per spec Section 4.4.
+// ABOUTME: Iterative Newton-Raphson for division/sqrt, 12-24 cycle latency, ~40K gates.
+
+// Reciprocal initial approximation table (8-bit input, 10-bit output)
+// Uses lookup table for initial estimate, then Newton-Raphson iterations
+module recip_lut(
+    input [7:0] mant_msb,      // Top 8 bits of mantissa (after implicit 1)
+    output [9:0] approx        // Initial approximation
+);
+    // Lookup table for 1/x approximation
+    // Input: 1.xxxxxxx in range [1, 2)
+    // Output: scaled approximation
+    // Using piecewise linear approximation
+
+    // Simplified: just use top bits for coarse estimate
+    // Real implementation would have 256-entry LUT
+    assign approx =
+        (mant_msb < 8'd32) ? 10'd1023 :
+        (mant_msb < 8'd64) ? 10'd960 :
+        (mant_msb < 8'd96) ? 10'd896 :
+        (mant_msb < 8'd128) ? 10'd832 :
+        (mant_msb < 8'd160) ? 10'd768 :
+        (mant_msb < 8'd192) ? 10'd704 :
+        (mant_msb < 8'd224) ? 10'd640 :
+        10'd576;
+endmodule
+
+// Reciprocal square root initial approximation table
+module rsqrt_lut(
+    input [7:0] mant_msb,
+    input exp_odd,             // Is exponent odd?
+    output [9:0] approx
+);
+    // rsqrt(1.x) for x in [0,1): result in [1/sqrt(2), 1)
+    // rsqrt(1.x) for x in [1,2): result in [1/2, 1/sqrt(2))
+
+    assign approx =
+        exp_odd ?
+            ((mant_msb < 8'd128) ? 10'd724 : 10'd512) :  // sqrt(2) adjustment
+            ((mant_msb < 8'd128) ? 10'd1024 : 10'd724);
+endmodule
+
+// Newton-Raphson iteration for reciprocal: x_{n+1} = x_n * (2 - d * x_n)
+module nr_recip_iteration(
+    input clk,
+    input rst,
+
+    input [52:0] divisor,      // d (normalized)
+    input [52:0] estimate,     // x_n
+    input start,
+
+    output [52:0] next_estimate,  // x_{n+1}
+    output valid
+);
+    // Compute d * x_n (106-bit product, take upper 53 bits)
+    wire [105:0] dx = divisor * estimate;
+    wire [52:0] dx_norm = dx[105:53];
+
+    // Compute 2 - d*x_n
+    // 2.0 in this format is approximately 2^53
+    wire [53:0] two = 54'h20000000000000;  // 2.0
+    wire [53:0] two_minus_dx = two - {1'b0, dx_norm};
+
+    // Compute x_n * (2 - d*x_n)
+    wire [105:0] product = estimate * two_minus_dx[52:0];
+
+    // Normalize result
+    assign next_estimate = product[105:53];
+
+    // Single cycle for iteration
+    wire valid_reg;
+    dff valid_ff(.d(start), .clk(clk), .q(valid_reg), .qn());
+    assign valid = valid_reg;
+endmodule
+
+// Newton-Raphson iteration for reciprocal sqrt: x_{n+1} = x_n * (3 - d * x_n^2) / 2
+module nr_rsqrt_iteration(
+    input clk,
+    input rst,
+
+    input [52:0] radicand,     // d (normalized)
+    input [52:0] estimate,     // x_n
+    input start,
+
+    output [52:0] next_estimate,
+    output valid
+);
+    // Compute x_n^2
+    wire [105:0] x_squared = estimate * estimate;
+    wire [52:0] x2_norm = x_squared[105:53];
+
+    // Compute d * x_n^2
+    wire [105:0] dx2 = radicand * x2_norm;
+    wire [52:0] dx2_norm = dx2[105:53];
+
+    // Compute 3 - d*x_n^2
+    wire [53:0] three = 54'h30000000000000;  // 3.0 scaled
+    wire [53:0] three_minus_dx2 = three - {1'b0, dx2_norm};
+
+    // Compute x_n * (3 - d*x_n^2)
+    wire [105:0] product = estimate * three_minus_dx2[52:0];
+
+    // Divide by 2 (right shift by 1)
+    assign next_estimate = product[106:54];
+
+    wire valid_reg;
+    dff valid_ff(.d(start), .clk(clk), .q(valid_reg), .qn());
+    assign valid = valid_reg;
+endmodule
+
+// Division state machine
+module div_fsm(
+    input clk,
+    input rst,
+
+    input start,
+    input is_sqrt,
+
+    output [3:0] state,
+    output [3:0] iteration,
+    output done
+);
+    // States
+    parameter IDLE = 4'd0;
+    parameter LOOKUP = 4'd1;
+    parameter ITER1 = 4'd2;
+    parameter ITER2 = 4'd3;
+    parameter ITER3 = 4'd4;
+    parameter ITER4 = 4'd5;
+    parameter FINAL_MUL = 4'd6;
+    parameter NORMALIZE = 4'd7;
+    parameter ROUND = 4'd8;
+    parameter DONE = 4'd9;
+
+    wire [3:0] current_state;
+    wire [3:0] next_state;
+    wire [3:0] iter_count;
+    wire [3:0] next_iter;
+
+    // State transitions
+    assign next_state =
+        (current_state == IDLE) & start ? LOOKUP :
+        (current_state == LOOKUP) ? ITER1 :
+        (current_state == ITER1) ? ITER2 :
+        (current_state == ITER2) ? ITER3 :
+        (current_state == ITER3) ? ITER4 :
+        (current_state == ITER4) ? FINAL_MUL :
+        (current_state == FINAL_MUL) ? NORMALIZE :
+        (current_state == NORMALIZE) ? ROUND :
+        (current_state == ROUND) ? DONE :
+        (current_state == DONE) ? IDLE :
+        current_state;
+
+    // State register
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        dff state_ff(.d(next_state[bit]), .clk(clk), .q(current_state[bit]), .qn());
+    end endgenerate
+
+    // Iteration counter
+    assign next_iter =
+        (current_state == IDLE) ? 4'd0 :
+        (current_state >= ITER1) & (current_state <= ITER4) ? iter_count + 1 :
+        iter_count;
+
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        dff iter_ff(.d(next_iter[bit]), .clk(clk), .q(iter_count[bit]), .qn());
+    end endgenerate
+
+    assign state = current_state;
+    assign iteration = iter_count;
+    assign done = (current_state == DONE);
+endmodule
+
+// FP Division core
+module fp_div_core(
+    input clk,
+    input rst,
+
+    input [63:0] dividend,
+    input [63:0] divisor,
+    input start,
+    input is_single,
+    input [2:0] rounding_mode,
+
+    output [63:0] result,
+    output valid,
+    output [4:0] exceptions
+);
+    // Unpack operands
+    wire sign_a, sign_b;
+    wire [10:0] exp_a, exp_b;
+    wire [51:0] mant_a, mant_b;
+    wire zero_a, zero_b, inf_a, inf_b, nan_a, nan_b;
+
+    fp64_unpack unpack_a(
+        .fp_val(dividend),
+        .sign(sign_a),
+        .exponent(exp_a),
+        .mantissa(mant_a),
+        .is_zero(zero_a),
+        .is_inf(inf_a),
+        .is_nan(nan_a),
+        .is_denorm()
+    );
+
+    fp64_unpack unpack_b(
+        .fp_val(divisor),
+        .sign(sign_b),
+        .exponent(exp_b),
+        .mantissa(mant_b),
+        .is_zero(zero_b),
+        .is_inf(inf_b),
+        .is_nan(nan_b),
+        .is_denorm()
+    );
+
+    // Result sign
+    wire result_sign = sign_a ^ sign_b;
+
+    // Special cases
+    wire div_by_zero = zero_b & ~zero_a & ~nan_a;
+    wire result_nan = nan_a | nan_b | (zero_a & zero_b) | (inf_a & inf_b);
+    wire result_inf = inf_a | div_by_zero;
+    wire result_zero = zero_a | inf_b;
+
+    // FSM
+    wire [3:0] state;
+    wire [3:0] iteration;
+    wire fsm_done;
+
+    div_fsm fsm(
+        .clk(clk),
+        .rst(rst),
+        .start(start),
+        .is_sqrt(1'b0),
+        .state(state),
+        .iteration(iteration),
+        .done(fsm_done)
+    );
+
+    // Initial reciprocal approximation
+    wire [9:0] recip_approx;
+    recip_lut lut(
+        .mant_msb(mant_b[51:44]),
+        .approx(recip_approx)
+    );
+
+    // Extend to 53 bits
+    wire [52:0] divisor_mant = {1'b1, mant_b};
+    wire [52:0] dividend_mant = {1'b1, mant_a};
+
+    // Estimate register
+    wire [52:0] estimate_reg;
+    wire [52:0] next_estimate;
+
+    // Newton-Raphson iteration
+    wire [52:0] nr_result;
+    wire nr_valid;
+
+    nr_recip_iteration nr_iter(
+        .clk(clk),
+        .rst(rst),
+        .divisor(divisor_mant),
+        .estimate(estimate_reg),
+        .start(state >= 4'd2 && state <= 4'd5),
+        .next_estimate(nr_result),
+        .valid(nr_valid)
+    );
+
+    // Update estimate
+    wire [52:0] init_estimate = {recip_approx, 43'b0};  // Initial from LUT
+    wire [52:0] new_estimate =
+        (state == 4'd1) ? init_estimate :  // LOOKUP
+        nr_result;
+
+    generate for (bit = 0; bit < 53; bit = bit + 1) begin
+        wire load_est = (state >= 4'd1) & (state <= 4'd5);
+        wire d_in = load_est ? new_estimate[bit] : estimate_reg[bit];
+        dff est_ff(.d(d_in), .clk(clk), .q(estimate_reg[bit]), .qn());
+    end endgenerate
+
+    // Final multiplication: dividend * (1/divisor)
+    wire [105:0] final_product = dividend_mant * estimate_reg;
+    wire [52:0] quotient_mant = final_product[104:52];
+
+    // Compute result exponent: exp_a - exp_b + bias
+    wire [12:0] result_exp = {2'b0, exp_a} - {2'b0, exp_b} + 13'd1023;
+
+    // Normalize if needed (quotient might be in [0.5, 1) or [1, 2))
+    wire needs_norm = ~quotient_mant[52];
+    wire [52:0] norm_mant = needs_norm ? {quotient_mant[51:0], 1'b0} : quotient_mant;
+    wire [12:0] norm_exp = needs_norm ? result_exp - 1 : result_exp;
+
+    // Rounding (simplified - just truncate for now)
+    wire [51:0] final_mant = norm_mant[51:0];
+
+    // Pack result
+    wire result_overflow = (norm_exp >= 13'd2047) & ~result_zero & ~result_nan;
+    wire result_underflow = norm_exp[12] | (norm_exp == 13'd0);
+
+    wire [10:0] packed_exp =
+        result_nan ? 11'h7FF :
+        result_inf ? 11'h7FF :
+        result_zero ? 11'h000 :
+        result_overflow ? 11'h7FF :
+        result_underflow ? 11'h000 :
+        norm_exp[10:0];
+
+    wire [51:0] packed_mant =
+        result_nan ? 52'h8000000000000 :  // Quiet NaN
+        result_inf ? 52'b0 :
+        result_zero ? 52'b0 :
+        result_overflow ? 52'b0 :
+        result_underflow ? 52'b0 :
+        final_mant;
+
+    assign result = {result_sign, packed_exp, packed_mant};
+    assign valid = fsm_done;
+    assign exceptions = {
+        result_nan & (zero_a & zero_b),  // NV: Invalid (0/0)
+        div_by_zero,                      // DZ: Division by zero
+        result_overflow,                  // OF: Overflow
+        result_underflow,                 // UF: Underflow
+        1'b0                              // NX: Inexact (simplified)
+    };
+endmodule
+
+// FP Square Root core
+module fp_sqrt_core(
+    input clk,
+    input rst,
+
+    input [63:0] radicand,
+    input start,
+    input is_single,
+    input [2:0] rounding_mode,
+
+    output [63:0] result,
+    output valid,
+    output [4:0] exceptions
+);
+    // Unpack operand
+    wire sign;
+    wire [10:0] exponent;
+    wire [51:0] mantissa;
+    wire is_zero, is_inf, is_nan, is_denorm;
+
+    fp64_unpack unpack(
+        .fp_val(radicand),
+        .sign(sign),
+        .exponent(exponent),
+        .mantissa(mantissa),
+        .is_zero(is_zero),
+        .is_inf(is_inf),
+        .is_nan(is_nan),
+        .is_denorm(is_denorm)
+    );
+
+    // Special cases
+    wire invalid = sign & ~is_zero & ~is_nan;  // sqrt of negative
+    wire result_nan = is_nan | invalid;
+    wire result_inf = is_inf & ~sign;
+    wire result_zero = is_zero;
+
+    // FSM
+    wire [3:0] state;
+    wire [3:0] iteration;
+    wire fsm_done;
+
+    div_fsm fsm(
+        .clk(clk),
+        .rst(rst),
+        .start(start),
+        .is_sqrt(1'b1),
+        .state(state),
+        .iteration(iteration),
+        .done(fsm_done)
+    );
+
+    // Initial rsqrt approximation
+    wire exp_odd = exponent[0];
+    wire [9:0] rsqrt_approx;
+    rsqrt_lut lut(
+        .mant_msb(mantissa[51:44]),
+        .exp_odd(exp_odd),
+        .approx(rsqrt_approx)
+    );
+
+    // Adjust mantissa for odd exponent (shift right by 1)
+    wire [52:0] adj_mant = exp_odd ? {1'b0, 1'b1, mantissa[51:1]} : {1'b1, mantissa};
+
+    // Estimate register
+    wire [52:0] estimate_reg;
+
+    // Newton-Raphson iteration for rsqrt
+    wire [52:0] nr_result;
+    wire nr_valid;
+
+    nr_rsqrt_iteration nr_iter(
+        .clk(clk),
+        .rst(rst),
+        .radicand(adj_mant),
+        .estimate(estimate_reg),
+        .start(state >= 4'd2 && state <= 4'd5),
+        .next_estimate(nr_result),
+        .valid(nr_valid)
+    );
+
+    // Update estimate
+    wire [52:0] init_estimate = {rsqrt_approx, 43'b0};
+    wire [52:0] new_estimate =
+        (state == 4'd1) ? init_estimate :
+        nr_result;
+
+    generate for (bit = 0; bit < 53; bit = bit + 1) begin
+        wire load_est = (state >= 4'd1) & (state <= 4'd5);
+        wire d_in = load_est ? new_estimate[bit] : estimate_reg[bit];
+        dff est_ff(.d(d_in), .clk(clk), .q(estimate_reg[bit]), .qn());
+    end endgenerate
+
+    // Final: sqrt(x) = x * rsqrt(x)
+    wire [105:0] final_product = adj_mant * estimate_reg;
+    wire [52:0] sqrt_mant = final_product[104:52];
+
+    // Result exponent: (exp - bias) / 2 + bias = (exp + bias) / 2
+    wire [11:0] biased_exp = {1'b0, exponent} + 12'd1023;
+    wire [10:0] result_exp = biased_exp[11:1];
+
+    // Normalize
+    wire needs_norm = ~sqrt_mant[52];
+    wire [52:0] norm_mant = needs_norm ? {sqrt_mant[51:0], 1'b0} : sqrt_mant;
+    wire [10:0] norm_exp = needs_norm ? result_exp - 1 : result_exp;
+
+    // Pack result
+    wire [10:0] packed_exp =
+        result_nan ? 11'h7FF :
+        result_inf ? 11'h7FF :
+        result_zero ? 11'h000 :
+        norm_exp;
+
+    wire [51:0] packed_mant =
+        result_nan ? 52'h8000000000000 :
+        result_inf ? 52'b0 :
+        result_zero ? 52'b0 :
+        norm_mant[51:0];
+
+    assign result = {1'b0, packed_exp, packed_mant};  // sqrt always positive
+    assign valid = fsm_done;
+    assign exceptions = {
+        invalid,  // NV: Invalid (sqrt of negative)
+        1'b0,     // DZ: N/A
+        1'b0,     // OF: N/A for sqrt
+        1'b0,     // UF: Simplified
+        1'b0      // NX: Simplified
+    };
+endmodule
+
+// Complete FP Div/Sqrt unit with ROB interface
+module fpu_div_unit(
+    input clk,
+    input rst,
+
+    // Issue interface
+    input [63:0] rs1_val,
+    input [63:0] rs2_val,
+    input is_sqrt,            // 0 = division, 1 = sqrt
+    input is_single,
+    input [2:0] rounding_mode,
+    input valid_in,
+    input [7:0] rob_index,
+    input [8:0] dest_phys_reg,
+
+    // Output
+    output [63:0] result,
+    output [4:0] fflags,
+    output valid_out,
+    output busy,
+    output [7:0] rob_index_out,
+    output [8:0] dest_phys_reg_out
+);
+    // Division unit
+    wire [63:0] div_result;
+    wire div_valid;
+    wire [4:0] div_exceptions;
+
+    fp_div_core div_unit(
+        .clk(clk),
+        .rst(rst),
+        .dividend(rs1_val),
+        .divisor(rs2_val),
+        .start(valid_in & ~is_sqrt),
+        .is_single(is_single),
+        .rounding_mode(rounding_mode),
+        .result(div_result),
+        .valid(div_valid),
+        .exceptions(div_exceptions)
+    );
+
+    // Square root unit
+    wire [63:0] sqrt_result;
+    wire sqrt_valid;
+    wire [4:0] sqrt_exceptions;
+
+    fp_sqrt_core sqrt_unit(
+        .clk(clk),
+        .rst(rst),
+        .radicand(rs1_val),
+        .start(valid_in & is_sqrt),
+        .is_single(is_single),
+        .rounding_mode(rounding_mode),
+        .result(sqrt_result),
+        .valid(sqrt_valid),
+        .exceptions(sqrt_exceptions)
+    );
+
+    // Track which operation is in progress
+    wire op_is_sqrt_reg;
+    dff op_ff(.d(valid_in ? is_sqrt : op_is_sqrt_reg), .clk(clk), .q(op_is_sqrt_reg), .qn());
+
+    // ROB index and dest reg storage during computation
+    wire [7:0] rob_reg;
+    wire [8:0] dest_reg;
+
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        wire d_in = valid_in ? rob_index[bit] : rob_reg[bit];
+        dff rob_ff(.d(d_in), .clk(clk), .q(rob_reg[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 9; bit = bit + 1) begin
+        wire d_in = valid_in ? dest_phys_reg[bit] : dest_reg[bit];
+        dff dest_ff(.d(d_in), .clk(clk), .q(dest_reg[bit]), .qn());
+    end endgenerate
+
+    // Busy tracking
+    wire busy_reg;
+    wire set_busy = valid_in;
+    wire clear_busy = div_valid | sqrt_valid;
+    wire next_busy = set_busy | (busy_reg & ~clear_busy);
+    dff busy_ff(.d(next_busy), .clk(clk), .q(busy_reg), .qn());
+
+    // Output mux
+    assign result = op_is_sqrt_reg ? sqrt_result : div_result;
+    assign fflags = op_is_sqrt_reg ? sqrt_exceptions : div_exceptions;
+    assign valid_out = div_valid | sqrt_valid;
+    assign busy = busy_reg;
+    assign rob_index_out = rob_reg;
+    assign dest_phys_reg_out = dest_reg;
+endmodule

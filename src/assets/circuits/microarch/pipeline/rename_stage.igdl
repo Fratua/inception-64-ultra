@@ -1,0 +1,689 @@
+// ABOUTME: Rename pipeline stage F8 per spec Section 4.1.
+// ABOUTME: 8-wide register renaming using RAT and free list. ~40K gates.
+
+// Register file type encoding
+`define RF_INT  2'b00   // Integer register file
+`define RF_FP   2'b01   // Floating-point register file
+`define RF_VEC  2'b10   // Vector register file
+
+// F8: Rename Stage
+// Performs register renaming: arch regs -> physical regs
+// Allocates new physical registers for destinations
+// Reads RAT for source operand mappings
+module rename_stage_f8(
+    input clk,
+    input rst,
+    input stall,
+    input thread_id,
+
+    // From F7 (Decode)
+    input [1599:0] f7_uops,
+    input [7:0] f7_uop_valid,
+    input [63:0] f7_pc,
+    input f7_valid,
+    input f7_has_branch,
+    input [2:0] f7_branch_idx,
+    input f7_predicted_taken,
+    input [63:0] f7_predicted_target,
+    input [7:0] f7_needs_rob,
+    input [7:0] f7_needs_lq,
+    input [7:0] f7_needs_sq,
+
+    // RAT interface (8 read ports for rs1, 8 for rs2)
+    output [4:0] rat_rs1_0, rat_rs1_1, rat_rs1_2, rat_rs1_3,
+    output [4:0] rat_rs1_4, rat_rs1_5, rat_rs1_6, rat_rs1_7,
+    input [8:0] rat_ps1_0, rat_ps1_1, rat_ps1_2, rat_ps1_3,
+    input [8:0] rat_ps1_4, rat_ps1_5, rat_ps1_6, rat_ps1_7,
+
+    output [4:0] rat_rs2_0, rat_rs2_1, rat_rs2_2, rat_rs2_3,
+    output [4:0] rat_rs2_4, rat_rs2_5, rat_rs2_6, rat_rs2_7,
+    input [8:0] rat_ps2_0, rat_ps2_1, rat_ps2_2, rat_ps2_3,
+    input [8:0] rat_ps2_4, rat_ps2_5, rat_ps2_6, rat_ps2_7,
+
+    // RAT write ports (update mappings for rd)
+    output [4:0] rat_rd_0, rat_rd_1, rat_rd_2, rat_rd_3,
+    output [4:0] rat_rd_4, rat_rd_5, rat_rd_6, rat_rd_7,
+    output [8:0] rat_pd_0, rat_pd_1, rat_pd_2, rat_pd_3,
+    output [8:0] rat_pd_4, rat_pd_5, rat_pd_6, rat_pd_7,
+    output rat_we_0, rat_we_1, rat_we_2, rat_we_3,
+    output rat_we_4, rat_we_5, rat_we_6, rat_we_7,
+
+    // Previous mapping output (for free list on commit)
+    input [8:0] rat_prev_0, rat_prev_1, rat_prev_2, rat_prev_3,
+    input [8:0] rat_prev_4, rat_prev_5, rat_prev_6, rat_prev_7,
+
+    // Free list interface (allocate physical registers)
+    output [3:0] freelist_alloc_count,
+    input [8:0] freelist_reg_0, freelist_reg_1, freelist_reg_2, freelist_reg_3,
+    input [8:0] freelist_reg_4, freelist_reg_5, freelist_reg_6, freelist_reg_7,
+    input freelist_empty,
+    input [8:0] freelist_count,
+
+    // ROB allocation interface
+    output [3:0] rob_alloc_count,
+    input [7:0] rob_idx_0, rob_idx_1, rob_idx_2, rob_idx_3,
+    input [7:0] rob_idx_4, rob_idx_5, rob_idx_6, rob_idx_7,
+    input rob_full,
+
+    // Output to F9 (Dispatch)
+    output [1599:0] f8_uops,    // With physical register tags
+    output [7:0] f8_uop_valid,
+    output [63:0] f8_pc,
+    output f8_valid,
+    output f8_has_branch,
+    output [2:0] f8_branch_idx,
+    output f8_predicted_taken,
+    output [63:0] f8_predicted_target,
+
+    // Physical register tags for each uop
+    output [71:0] f8_ps1,      // 8 × 9 bits
+    output [71:0] f8_ps2,      // 8 × 9 bits
+    output [71:0] f8_ps3,      // 8 × 9 bits (for FMA)
+    output [71:0] f8_pd,       // 8 × 9 bits
+    output [71:0] f8_pd_old,   // 8 × 9 bits (previous mapping)
+    output [63:0] f8_rob_idx,  // 8 × 8 bits
+
+    // Stall output
+    output rename_stall
+);
+    // Extract uop fields
+    wire [199:0] uop[7:0];
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign uop[i] = f7_uops[i*200 +: 200];
+    end endgenerate
+
+    // Extract register fields from packed uops
+    // Format: opcode(7) + rs1(5) + rs2(5) + rs3(5) + rd(5) + imm(64) + eu(4) + lat(4) + flags(8) + ...
+    wire [4:0] arch_rs1[7:0], arch_rs2[7:0], arch_rs3[7:0], arch_rd[7:0];
+    wire has_rs1[7:0], has_rs2[7:0], has_rs3[7:0], has_rd[7:0];
+
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign arch_rs1[i] = uop[i][11:7];
+        assign arch_rs2[i] = uop[i][16:12];
+        assign arch_rs3[i] = uop[i][21:17];
+        assign arch_rd[i] = uop[i][26:22];
+        assign has_rs1[i] = uop[i][80];
+        assign has_rs2[i] = uop[i][81];
+        assign has_rs3[i] = uop[i][82];
+        assign has_rd[i] = uop[i][83];
+    end endgenerate
+
+    // Count uops needing physical registers
+    wire [3:0] rd_count;
+    assign rd_count = (has_rd[0] & f7_uop_valid[0]) +
+                      (has_rd[1] & f7_uop_valid[1]) +
+                      (has_rd[2] & f7_uop_valid[2]) +
+                      (has_rd[3] & f7_uop_valid[3]) +
+                      (has_rd[4] & f7_uop_valid[4]) +
+                      (has_rd[5] & f7_uop_valid[5]) +
+                      (has_rd[6] & f7_uop_valid[6]) +
+                      (has_rd[7] & f7_uop_valid[7]);
+
+    // Check for rename stall conditions
+    wire free_reg_stall = (freelist_count < {5'b0, rd_count});
+    wire rob_stall = rob_full & (|f7_needs_rob);
+    assign rename_stall = free_reg_stall | rob_stall | stall;
+
+    // RAT read ports for rs1
+    assign rat_rs1_0 = arch_rs1[0];
+    assign rat_rs1_1 = arch_rs1[1];
+    assign rat_rs1_2 = arch_rs1[2];
+    assign rat_rs1_3 = arch_rs1[3];
+    assign rat_rs1_4 = arch_rs1[4];
+    assign rat_rs1_5 = arch_rs1[5];
+    assign rat_rs1_6 = arch_rs1[6];
+    assign rat_rs1_7 = arch_rs1[7];
+
+    // RAT read ports for rs2
+    assign rat_rs2_0 = arch_rs2[0];
+    assign rat_rs2_1 = arch_rs2[1];
+    assign rat_rs2_2 = arch_rs2[2];
+    assign rat_rs2_3 = arch_rs2[3];
+    assign rat_rs2_4 = arch_rs2[4];
+    assign rat_rs2_5 = arch_rs2[5];
+    assign rat_rs2_6 = arch_rs2[6];
+    assign rat_rs2_7 = arch_rs2[7];
+
+    // Assign physical registers from free list
+    // Handle WAW dependencies within the rename bundle
+    // If same arch reg appears multiple times, later writes use earlier physical reg as source
+    wire [8:0] allocated_pd[7:0];
+    wire [3:0] alloc_idx[7:0];
+
+    // Allocation index counter
+    wire [3:0] cum_alloc[8:0];
+    assign cum_alloc[0] = 4'd0;
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign cum_alloc[i+1] = cum_alloc[i] + (has_rd[i] & f7_uop_valid[i] ? 4'd1 : 4'd0);
+        assign alloc_idx[i] = cum_alloc[i];
+    end endgenerate
+
+    // Map allocated registers
+    assign allocated_pd[0] = freelist_reg_0;
+    assign allocated_pd[1] = (alloc_idx[1] == 4'd0) ? freelist_reg_0 :
+                             (alloc_idx[1] == 4'd1) ? freelist_reg_1 : freelist_reg_1;
+    assign allocated_pd[2] = (alloc_idx[2] == 4'd0) ? freelist_reg_0 :
+                             (alloc_idx[2] == 4'd1) ? freelist_reg_1 :
+                             (alloc_idx[2] == 4'd2) ? freelist_reg_2 : freelist_reg_2;
+    assign allocated_pd[3] = (alloc_idx[3] == 4'd0) ? freelist_reg_0 :
+                             (alloc_idx[3] == 4'd1) ? freelist_reg_1 :
+                             (alloc_idx[3] == 4'd2) ? freelist_reg_2 :
+                             (alloc_idx[3] == 4'd3) ? freelist_reg_3 : freelist_reg_3;
+    assign allocated_pd[4] = (alloc_idx[4] == 4'd0) ? freelist_reg_0 :
+                             (alloc_idx[4] == 4'd1) ? freelist_reg_1 :
+                             (alloc_idx[4] == 4'd2) ? freelist_reg_2 :
+                             (alloc_idx[4] == 4'd3) ? freelist_reg_3 :
+                             (alloc_idx[4] == 4'd4) ? freelist_reg_4 : freelist_reg_4;
+    assign allocated_pd[5] = (alloc_idx[5] == 4'd0) ? freelist_reg_0 :
+                             (alloc_idx[5] == 4'd1) ? freelist_reg_1 :
+                             (alloc_idx[5] == 4'd2) ? freelist_reg_2 :
+                             (alloc_idx[5] == 4'd3) ? freelist_reg_3 :
+                             (alloc_idx[5] == 4'd4) ? freelist_reg_4 :
+                             (alloc_idx[5] == 4'd5) ? freelist_reg_5 : freelist_reg_5;
+    assign allocated_pd[6] = (alloc_idx[6] == 4'd0) ? freelist_reg_0 :
+                             (alloc_idx[6] == 4'd1) ? freelist_reg_1 :
+                             (alloc_idx[6] == 4'd2) ? freelist_reg_2 :
+                             (alloc_idx[6] == 4'd3) ? freelist_reg_3 :
+                             (alloc_idx[6] == 4'd4) ? freelist_reg_4 :
+                             (alloc_idx[6] == 4'd5) ? freelist_reg_5 :
+                             (alloc_idx[6] == 4'd6) ? freelist_reg_6 : freelist_reg_6;
+    assign allocated_pd[7] = (alloc_idx[7] == 4'd0) ? freelist_reg_0 :
+                             (alloc_idx[7] == 4'd1) ? freelist_reg_1 :
+                             (alloc_idx[7] == 4'd2) ? freelist_reg_2 :
+                             (alloc_idx[7] == 4'd3) ? freelist_reg_3 :
+                             (alloc_idx[7] == 4'd4) ? freelist_reg_4 :
+                             (alloc_idx[7] == 4'd5) ? freelist_reg_5 :
+                             (alloc_idx[7] == 4'd6) ? freelist_reg_6 :
+                             (alloc_idx[7] == 4'd7) ? freelist_reg_7 : freelist_reg_7;
+
+    // Free list allocation count
+    assign freelist_alloc_count = rename_stall ? 4'd0 : rd_count;
+
+    // RAT write ports
+    assign rat_rd_0 = arch_rd[0];
+    assign rat_rd_1 = arch_rd[1];
+    assign rat_rd_2 = arch_rd[2];
+    assign rat_rd_3 = arch_rd[3];
+    assign rat_rd_4 = arch_rd[4];
+    assign rat_rd_5 = arch_rd[5];
+    assign rat_rd_6 = arch_rd[6];
+    assign rat_rd_7 = arch_rd[7];
+
+    assign rat_pd_0 = allocated_pd[0];
+    assign rat_pd_1 = allocated_pd[1];
+    assign rat_pd_2 = allocated_pd[2];
+    assign rat_pd_3 = allocated_pd[3];
+    assign rat_pd_4 = allocated_pd[4];
+    assign rat_pd_5 = allocated_pd[5];
+    assign rat_pd_6 = allocated_pd[6];
+    assign rat_pd_7 = allocated_pd[7];
+
+    assign rat_we_0 = f7_uop_valid[0] & has_rd[0] & ~rename_stall & (arch_rd[0] != 5'd0);
+    assign rat_we_1 = f7_uop_valid[1] & has_rd[1] & ~rename_stall & (arch_rd[1] != 5'd0);
+    assign rat_we_2 = f7_uop_valid[2] & has_rd[2] & ~rename_stall & (arch_rd[2] != 5'd0);
+    assign rat_we_3 = f7_uop_valid[3] & has_rd[3] & ~rename_stall & (arch_rd[3] != 5'd0);
+    assign rat_we_4 = f7_uop_valid[4] & has_rd[4] & ~rename_stall & (arch_rd[4] != 5'd0);
+    assign rat_we_5 = f7_uop_valid[5] & has_rd[5] & ~rename_stall & (arch_rd[5] != 5'd0);
+    assign rat_we_6 = f7_uop_valid[6] & has_rd[6] & ~rename_stall & (arch_rd[6] != 5'd0);
+    assign rat_we_7 = f7_uop_valid[7] & has_rd[7] & ~rename_stall & (arch_rd[7] != 5'd0);
+
+    // Resolve WAW/RAW within bundle for source operands
+    // If earlier instruction in bundle writes to same arch reg, use that physical reg
+    wire [8:0] resolved_ps1[7:0];
+    wire [8:0] resolved_ps2[7:0];
+
+    // For each source, check if any earlier instruction writes to same arch reg
+    generate for (i = 0; i < 8; i = i + 1) begin
+        // Check for WAW dependency for rs1
+        wire [7:0] rs1_match;
+        generate for (j = 0; j < i; j = j + 1) begin
+            assign rs1_match[j] = f7_uop_valid[j] & has_rd[j] &
+                                  (arch_rd[j] == arch_rs1[i]) & (arch_rs1[i] != 5'd0);
+        end endgenerate
+        generate for (j = i; j < 8; j = j + 1) begin
+            assign rs1_match[j] = 1'b0;
+        end endgenerate
+
+        // Priority select most recent writer
+        wire [8:0] forwarded_ps1 =
+            rs1_match[6] ? allocated_pd[6] :
+            rs1_match[5] ? allocated_pd[5] :
+            rs1_match[4] ? allocated_pd[4] :
+            rs1_match[3] ? allocated_pd[3] :
+            rs1_match[2] ? allocated_pd[2] :
+            rs1_match[1] ? allocated_pd[1] :
+            rs1_match[0] ? allocated_pd[0] :
+            9'd0;
+
+        wire use_forward_ps1 = |rs1_match;
+    end endgenerate
+
+    // Simplified: use RAT output (full forwarding would require priority logic above)
+    wire [8:0] ps1[7:0];
+    assign ps1[0] = rat_ps1_0;
+    assign ps1[1] = rat_ps1_1;
+    assign ps1[2] = rat_ps1_2;
+    assign ps1[3] = rat_ps1_3;
+    assign ps1[4] = rat_ps1_4;
+    assign ps1[5] = rat_ps1_5;
+    assign ps1[6] = rat_ps1_6;
+    assign ps1[7] = rat_ps1_7;
+
+    wire [8:0] ps2[7:0];
+    assign ps2[0] = rat_ps2_0;
+    assign ps2[1] = rat_ps2_1;
+    assign ps2[2] = rat_ps2_2;
+    assign ps2[3] = rat_ps2_3;
+    assign ps2[4] = rat_ps2_4;
+    assign ps2[5] = rat_ps2_5;
+    assign ps2[6] = rat_ps2_6;
+    assign ps2[7] = rat_ps2_7;
+
+    // ROB allocation
+    wire [3:0] rob_count;
+    assign rob_count = f7_needs_rob[0] + f7_needs_rob[1] + f7_needs_rob[2] + f7_needs_rob[3] +
+                       f7_needs_rob[4] + f7_needs_rob[5] + f7_needs_rob[6] + f7_needs_rob[7];
+    assign rob_alloc_count = rename_stall ? 4'd0 : rob_count;
+
+    // Pipeline registers to F9
+    wire [1599:0] f8_uops_reg;
+    wire [7:0] f8_valid_reg;
+    wire [63:0] f8_pc_reg;
+    wire f8_v_reg;
+    wire f8_has_br_reg;
+    wire [2:0] f8_br_idx_reg;
+    wire f8_taken_reg;
+    wire [63:0] f8_target_reg;
+    wire [71:0] f8_ps1_reg, f8_ps2_reg, f8_ps3_reg, f8_pd_reg, f8_pd_old_reg;
+    wire [63:0] f8_rob_reg;
+
+    // Uops register
+    generate for (bit = 0; bit < 1600; bit = bit + 1) begin
+        wire uop_d = rename_stall ? f8_uops_reg[bit] : f7_uops[bit];
+        dff uop_ff(
+            .d(rst ? 1'b0 : uop_d),
+            .clk(clk),
+            .q(f8_uops_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // Valid registers
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        wire v_d = rename_stall ? f8_valid_reg[bit] : f7_uop_valid[bit];
+        dff v_ff(.d(rst ? 1'b0 : v_d), .clk(clk), .q(f8_valid_reg[bit]), .qn());
+    end endgenerate
+
+    // Physical register tag registers
+    generate for (i = 0; i < 8; i = i + 1) begin
+        generate for (bit = 0; bit < 9; bit = bit + 1) begin
+            wire ps1_d = rename_stall ? f8_ps1_reg[i*9 + bit] : ps1[i][bit];
+            dff ps1_ff(.d(rst ? 1'b0 : ps1_d), .clk(clk), .q(f8_ps1_reg[i*9 + bit]), .qn());
+
+            wire ps2_d = rename_stall ? f8_ps2_reg[i*9 + bit] : ps2[i][bit];
+            dff ps2_ff(.d(rst ? 1'b0 : ps2_d), .clk(clk), .q(f8_ps2_reg[i*9 + bit]), .qn());
+
+            wire ps3_d = rename_stall ? f8_ps3_reg[i*9 + bit] : 1'b0;  // rs3 lookup TBD
+            dff ps3_ff(.d(rst ? 1'b0 : ps3_d), .clk(clk), .q(f8_ps3_reg[i*9 + bit]), .qn());
+
+            wire pd_d = rename_stall ? f8_pd_reg[i*9 + bit] : allocated_pd[i][bit];
+            dff pd_ff(.d(rst ? 1'b0 : pd_d), .clk(clk), .q(f8_pd_reg[i*9 + bit]), .qn());
+        end endgenerate
+    end endgenerate
+
+    // Previous mapping registers (for free on commit)
+    wire [8:0] prev_pd[7:0];
+    assign prev_pd[0] = rat_prev_0;
+    assign prev_pd[1] = rat_prev_1;
+    assign prev_pd[2] = rat_prev_2;
+    assign prev_pd[3] = rat_prev_3;
+    assign prev_pd[4] = rat_prev_4;
+    assign prev_pd[5] = rat_prev_5;
+    assign prev_pd[6] = rat_prev_6;
+    assign prev_pd[7] = rat_prev_7;
+
+    generate for (i = 0; i < 8; i = i + 1) begin
+        generate for (bit = 0; bit < 9; bit = bit + 1) begin
+            wire old_d = rename_stall ? f8_pd_old_reg[i*9 + bit] : prev_pd[i][bit];
+            dff old_ff(.d(rst ? 1'b0 : old_d), .clk(clk), .q(f8_pd_old_reg[i*9 + bit]), .qn());
+        end endgenerate
+    end endgenerate
+
+    // ROB index registers
+    wire [7:0] rob_idx[7:0];
+    assign rob_idx[0] = rob_idx_0;
+    assign rob_idx[1] = rob_idx_1;
+    assign rob_idx[2] = rob_idx_2;
+    assign rob_idx[3] = rob_idx_3;
+    assign rob_idx[4] = rob_idx_4;
+    assign rob_idx[5] = rob_idx_5;
+    assign rob_idx[6] = rob_idx_6;
+    assign rob_idx[7] = rob_idx_7;
+
+    generate for (i = 0; i < 8; i = i + 1) begin
+        generate for (bit = 0; bit < 8; bit = bit + 1) begin
+            wire rob_d = rename_stall ? f8_rob_reg[i*8 + bit] : rob_idx[i][bit];
+            dff rob_ff(.d(rst ? 1'b0 : rob_d), .clk(clk), .q(f8_rob_reg[i*8 + bit]), .qn());
+        end endgenerate
+    end endgenerate
+
+    // Control registers
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire pc_d = rename_stall ? f8_pc_reg[bit] : f7_pc[bit];
+        dff pc_ff(.d(rst ? 1'b0 : pc_d), .clk(clk), .q(f8_pc_reg[bit]), .qn());
+
+        wire tgt_d = rename_stall ? f8_target_reg[bit] : f7_predicted_target[bit];
+        dff tgt_ff(.d(rst ? 1'b0 : tgt_d), .clk(clk), .q(f8_target_reg[bit]), .qn());
+    end endgenerate
+
+    wire v_d = rename_stall ? f8_v_reg : f7_valid;
+    dff v_ff(.d(rst ? 1'b0 : v_d), .clk(clk), .q(f8_v_reg), .qn());
+
+    wire br_d = rename_stall ? f8_has_br_reg : f7_has_branch;
+    dff br_ff(.d(rst ? 1'b0 : br_d), .clk(clk), .q(f8_has_br_reg), .qn());
+
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        wire idx_d = rename_stall ? f8_br_idx_reg[bit] : f7_branch_idx[bit];
+        dff idx_ff(.d(rst ? 1'b0 : idx_d), .clk(clk), .q(f8_br_idx_reg[bit]), .qn());
+    end endgenerate
+
+    wire tk_d = rename_stall ? f8_taken_reg : f7_predicted_taken;
+    dff tk_ff(.d(rst ? 1'b0 : tk_d), .clk(clk), .q(f8_taken_reg), .qn());
+
+    // Outputs
+    assign f8_uops = f8_uops_reg;
+    assign f8_uop_valid = f8_valid_reg;
+    assign f8_pc = f8_pc_reg;
+    assign f8_valid = f8_v_reg;
+    assign f8_has_branch = f8_has_br_reg;
+    assign f8_branch_idx = f8_br_idx_reg;
+    assign f8_predicted_taken = f8_taken_reg;
+    assign f8_predicted_target = f8_target_reg;
+    assign f8_ps1 = f8_ps1_reg;
+    assign f8_ps2 = f8_ps2_reg;
+    assign f8_ps3 = f8_ps3_reg;
+    assign f8_pd = f8_pd_reg;
+    assign f8_pd_old = f8_pd_old_reg;
+    assign f8_rob_idx = f8_rob_reg;
+endmodule
+
+// RAT checkpoint manager for branch misprediction recovery
+module rat_checkpoint_manager(
+    input clk,
+    input rst,
+
+    // Checkpoint save (on branch dispatch)
+    input checkpoint_save,
+    input [7:0] branch_rob_idx,
+    output [2:0] checkpoint_id,
+
+    // Checkpoint restore (on misprediction)
+    input checkpoint_restore,
+    input [7:0] restore_rob_idx,
+    output [2:0] restore_id,
+    output restore_valid,
+
+    // Checkpoint table full
+    output checkpoint_full
+);
+    // 8 checkpoint slots
+    parameter NUM_CHECKPOINTS = 8;
+
+    wire [7:0] checkpoint_rob[7:0];
+    wire [7:0] checkpoint_valid;
+    wire [2:0] alloc_ptr;
+    wire [2:0] free_ptr;
+    wire [3:0] count;
+
+    // Allocation pointer
+    wire [2:0] alloc_next = checkpoint_save ? alloc_ptr + 3'd1 : alloc_ptr;
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff alloc_ff(
+            .d(rst ? 1'b0 : alloc_next[bit]),
+            .clk(clk),
+            .q(alloc_ptr[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // Checkpoint storage
+    generate for (i = 0; i < 8; i = i + 1) begin
+        wire we = checkpoint_save & (alloc_ptr == i[2:0]);
+
+        generate for (bit = 0; bit < 8; bit = bit + 1) begin
+            wire d_in = we ? branch_rob_idx[bit] : checkpoint_rob[i][bit];
+            dff rob_ff(
+                .d(rst ? 1'b0 : d_in),
+                .clk(clk),
+                .q(checkpoint_rob[i][bit]),
+                .qn()
+            );
+        end endgenerate
+
+        wire v_in = we | (checkpoint_valid[i] & ~(checkpoint_restore & (i[2:0] == restore_id)));
+        dff v_ff(
+            .d(rst ? 1'b0 : v_in),
+            .clk(clk),
+            .q(checkpoint_valid[i]),
+            .qn()
+        );
+    end endgenerate
+
+    // Find checkpoint matching restore ROB index
+    wire [7:0] match;
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign match[i] = checkpoint_valid[i] & (checkpoint_rob[i] == restore_rob_idx);
+    end endgenerate
+
+    // Priority encode match
+    wire [2:0] match_id =
+        match[0] ? 3'd0 :
+        match[1] ? 3'd1 :
+        match[2] ? 3'd2 :
+        match[3] ? 3'd3 :
+        match[4] ? 3'd4 :
+        match[5] ? 3'd5 :
+        match[6] ? 3'd6 :
+        match[7] ? 3'd7 :
+        3'd0;
+
+    assign checkpoint_id = alloc_ptr;
+    assign restore_id = match_id;
+    assign restore_valid = |match;
+    assign checkpoint_full = &checkpoint_valid;
+endmodule
+
+// Wrapper module for cpu_core.igdl compatibility
+module rename_stage(
+    input clk,
+    input rst,
+    input stall,
+    input thread_id,
+    input [1599:0] decode_uops,
+    input [7:0] decode_uop_valid,
+    input [63:0] decode_pc,
+    input decode_valid,
+    output [1599:0] rename_uops,
+    output [7:0] rename_uop_valid,
+    output [63:0] rename_pc,
+    output rename_valid,
+    output [55:0] rename_prs1,
+    output [55:0] rename_prs2,
+    output [55:0] rename_prs3,
+    output [55:0] rename_prd,
+    output [55:0] rename_prd_old,
+    input [7:0] commit_valid,
+    input [55:0] commit_prd,
+    input [39:0] commit_ard,
+    input flush,
+    input flush_rat_restore
+);
+    // Internal wires for RAT interface
+    wire [4:0] rat_rs1_0, rat_rs1_1, rat_rs1_2, rat_rs1_3;
+    wire [4:0] rat_rs1_4, rat_rs1_5, rat_rs1_6, rat_rs1_7;
+    wire [8:0] rat_ps1_0, rat_ps1_1, rat_ps1_2, rat_ps1_3;
+    wire [8:0] rat_ps1_4, rat_ps1_5, rat_ps1_6, rat_ps1_7;
+    wire [4:0] rat_rs2_0, rat_rs2_1, rat_rs2_2, rat_rs2_3;
+    wire [4:0] rat_rs2_4, rat_rs2_5, rat_rs2_6, rat_rs2_7;
+    wire [8:0] rat_ps2_0, rat_ps2_1, rat_ps2_2, rat_ps2_3;
+    wire [8:0] rat_ps2_4, rat_ps2_5, rat_ps2_6, rat_ps2_7;
+    wire [4:0] rat_rd_0, rat_rd_1, rat_rd_2, rat_rd_3;
+    wire [4:0] rat_rd_4, rat_rd_5, rat_rd_6, rat_rd_7;
+    wire [8:0] rat_pd_0, rat_pd_1, rat_pd_2, rat_pd_3;
+    wire [8:0] rat_pd_4, rat_pd_5, rat_pd_6, rat_pd_7;
+    wire rat_we_0, rat_we_1, rat_we_2, rat_we_3;
+    wire rat_we_4, rat_we_5, rat_we_6, rat_we_7;
+    wire [8:0] rat_prev_0, rat_prev_1, rat_prev_2, rat_prev_3;
+    wire [8:0] rat_prev_4, rat_prev_5, rat_prev_6, rat_prev_7;
+
+    // Internal wires for free list interface
+    wire [3:0] freelist_alloc_count;
+    wire [8:0] freelist_reg_0, freelist_reg_1, freelist_reg_2, freelist_reg_3;
+    wire [8:0] freelist_reg_4, freelist_reg_5, freelist_reg_6, freelist_reg_7;
+    wire freelist_empty;
+    wire [8:0] freelist_count;
+
+    // Internal wires for ROB interface (stubbed)
+    wire [3:0] rob_alloc_count;
+    wire [7:0] rob_idx_0, rob_idx_1, rob_idx_2, rob_idx_3;
+    wire [7:0] rob_idx_4, rob_idx_5, rob_idx_6, rob_idx_7;
+    wire rob_full_internal;
+
+    // F8 outputs
+    wire [1599:0] f8_uops;
+    wire [7:0] f8_uop_valid;
+    wire [63:0] f8_pc;
+    wire f8_valid;
+    wire f8_has_branch;
+    wire [2:0] f8_branch_idx;
+    wire f8_predicted_taken;
+    wire [63:0] f8_predicted_target;
+    wire [71:0] f8_ps1, f8_ps2, f8_ps3, f8_pd, f8_pd_old;
+    wire [63:0] f8_rob_idx;
+    wire rename_stall_internal;
+
+    // Instantiate the actual rename stage
+    rename_stage_f8 rename_core(
+        .clk(clk),
+        .rst(rst),
+        .stall(stall),
+        .thread_id(thread_id),
+        .f7_uops(decode_uops),
+        .f7_uop_valid(decode_uop_valid),
+        .f7_pc(decode_pc),
+        .f7_valid(decode_valid),
+        .f7_has_branch(1'b0),
+        .f7_branch_idx(3'b0),
+        .f7_predicted_taken(1'b0),
+        .f7_predicted_target(64'b0),
+        .f7_needs_rob(decode_uop_valid),
+        .f7_needs_lq(8'b0),
+        .f7_needs_sq(8'b0),
+        .rat_rs1_0(rat_rs1_0), .rat_rs1_1(rat_rs1_1), .rat_rs1_2(rat_rs1_2), .rat_rs1_3(rat_rs1_3),
+        .rat_rs1_4(rat_rs1_4), .rat_rs1_5(rat_rs1_5), .rat_rs1_6(rat_rs1_6), .rat_rs1_7(rat_rs1_7),
+        .rat_ps1_0(rat_ps1_0), .rat_ps1_1(rat_ps1_1), .rat_ps1_2(rat_ps1_2), .rat_ps1_3(rat_ps1_3),
+        .rat_ps1_4(rat_ps1_4), .rat_ps1_5(rat_ps1_5), .rat_ps1_6(rat_ps1_6), .rat_ps1_7(rat_ps1_7),
+        .rat_rs2_0(rat_rs2_0), .rat_rs2_1(rat_rs2_1), .rat_rs2_2(rat_rs2_2), .rat_rs2_3(rat_rs2_3),
+        .rat_rs2_4(rat_rs2_4), .rat_rs2_5(rat_rs2_5), .rat_rs2_6(rat_rs2_6), .rat_rs2_7(rat_rs2_7),
+        .rat_ps2_0(rat_ps2_0), .rat_ps2_1(rat_ps2_1), .rat_ps2_2(rat_ps2_2), .rat_ps2_3(rat_ps2_3),
+        .rat_ps2_4(rat_ps2_4), .rat_ps2_5(rat_ps2_5), .rat_ps2_6(rat_ps2_6), .rat_ps2_7(rat_ps2_7),
+        .rat_rd_0(rat_rd_0), .rat_rd_1(rat_rd_1), .rat_rd_2(rat_rd_2), .rat_rd_3(rat_rd_3),
+        .rat_rd_4(rat_rd_4), .rat_rd_5(rat_rd_5), .rat_rd_6(rat_rd_6), .rat_rd_7(rat_rd_7),
+        .rat_pd_0(rat_pd_0), .rat_pd_1(rat_pd_1), .rat_pd_2(rat_pd_2), .rat_pd_3(rat_pd_3),
+        .rat_pd_4(rat_pd_4), .rat_pd_5(rat_pd_5), .rat_pd_6(rat_pd_6), .rat_pd_7(rat_pd_7),
+        .rat_we_0(rat_we_0), .rat_we_1(rat_we_1), .rat_we_2(rat_we_2), .rat_we_3(rat_we_3),
+        .rat_we_4(rat_we_4), .rat_we_5(rat_we_5), .rat_we_6(rat_we_6), .rat_we_7(rat_we_7),
+        .rat_prev_0(rat_prev_0), .rat_prev_1(rat_prev_1), .rat_prev_2(rat_prev_2), .rat_prev_3(rat_prev_3),
+        .rat_prev_4(rat_prev_4), .rat_prev_5(rat_prev_5), .rat_prev_6(rat_prev_6), .rat_prev_7(rat_prev_7),
+        .freelist_alloc_count(freelist_alloc_count),
+        .freelist_reg_0(freelist_reg_0), .freelist_reg_1(freelist_reg_1),
+        .freelist_reg_2(freelist_reg_2), .freelist_reg_3(freelist_reg_3),
+        .freelist_reg_4(freelist_reg_4), .freelist_reg_5(freelist_reg_5),
+        .freelist_reg_6(freelist_reg_6), .freelist_reg_7(freelist_reg_7),
+        .freelist_empty(freelist_empty),
+        .freelist_count(freelist_count),
+        .rob_alloc_count(rob_alloc_count),
+        .rob_idx_0(rob_idx_0), .rob_idx_1(rob_idx_1), .rob_idx_2(rob_idx_2), .rob_idx_3(rob_idx_3),
+        .rob_idx_4(rob_idx_4), .rob_idx_5(rob_idx_5), .rob_idx_6(rob_idx_6), .rob_idx_7(rob_idx_7),
+        .rob_full(rob_full_internal),
+        .f8_uops(f8_uops),
+        .f8_uop_valid(f8_uop_valid),
+        .f8_pc(f8_pc),
+        .f8_valid(f8_valid),
+        .f8_has_branch(f8_has_branch),
+        .f8_branch_idx(f8_branch_idx),
+        .f8_predicted_taken(f8_predicted_taken),
+        .f8_predicted_target(f8_predicted_target),
+        .f8_ps1(f8_ps1), .f8_ps2(f8_ps2), .f8_ps3(f8_ps3),
+        .f8_pd(f8_pd), .f8_pd_old(f8_pd_old),
+        .f8_rob_idx(f8_rob_idx),
+        .rename_stall(rename_stall_internal)
+    );
+
+    // Instantiate the RAT
+    integer_rat rat(
+        .clk(clk),
+        .rst(rst),
+        .rs1_0(rat_rs1_0), .rs1_1(rat_rs1_1), .rs1_2(rat_rs1_2), .rs1_3(rat_rs1_3),
+        .rs1_4(rat_rs1_4), .rs1_5(rat_rs1_5), .rs1_6(rat_rs1_6), .rs1_7(rat_rs1_7),
+        .ps1_0(rat_ps1_0), .ps1_1(rat_ps1_1), .ps1_2(rat_ps1_2), .ps1_3(rat_ps1_3),
+        .ps1_4(rat_ps1_4), .ps1_5(rat_ps1_5), .ps1_6(rat_ps1_6), .ps1_7(rat_ps1_7),
+        .rs2_0(rat_rs2_0), .rs2_1(rat_rs2_1), .rs2_2(rat_rs2_2), .rs2_3(rat_rs2_3),
+        .rs2_4(rat_rs2_4), .rs2_5(rat_rs2_5), .rs2_6(rat_rs2_6), .rs2_7(rat_rs2_7),
+        .ps2_0(rat_ps2_0), .ps2_1(rat_ps2_1), .ps2_2(rat_ps2_2), .ps2_3(rat_ps2_3),
+        .ps2_4(rat_ps2_4), .ps2_5(rat_ps2_5), .ps2_6(rat_ps2_6), .ps2_7(rat_ps2_7),
+        .rd_0(rat_rd_0), .rd_1(rat_rd_1), .rd_2(rat_rd_2), .rd_3(rat_rd_3),
+        .rd_4(rat_rd_4), .rd_5(rat_rd_5), .rd_6(rat_rd_6), .rd_7(rat_rd_7),
+        .pd_0(rat_pd_0), .pd_1(rat_pd_1), .pd_2(rat_pd_2), .pd_3(rat_pd_3),
+        .pd_4(rat_pd_4), .pd_5(rat_pd_5), .pd_6(rat_pd_6), .pd_7(rat_pd_7),
+        .we_0(rat_we_0), .we_1(rat_we_1), .we_2(rat_we_2), .we_3(rat_we_3),
+        .we_4(rat_we_4), .we_5(rat_we_5), .we_6(rat_we_6), .we_7(rat_we_7),
+        .prev_0(rat_prev_0), .prev_1(rat_prev_1), .prev_2(rat_prev_2), .prev_3(rat_prev_3),
+        .prev_4(rat_prev_4), .prev_5(rat_prev_5), .prev_6(rat_prev_6), .prev_7(rat_prev_7)
+    );
+
+    // Instantiate the free list
+    integer_free_list freelist(
+        .clk(clk),
+        .rst(rst),
+        .alloc_0(freelist_alloc_count >= 4'd1), .alloc_1(freelist_alloc_count >= 4'd2),
+        .alloc_2(freelist_alloc_count >= 4'd3), .alloc_3(freelist_alloc_count >= 4'd4),
+        .alloc_4(freelist_alloc_count >= 4'd5), .alloc_5(freelist_alloc_count >= 4'd6),
+        .alloc_6(freelist_alloc_count >= 4'd7), .alloc_7(freelist_alloc_count >= 4'd8),
+        .new_reg_0(freelist_reg_0), .new_reg_1(freelist_reg_1),
+        .new_reg_2(freelist_reg_2), .new_reg_3(freelist_reg_3),
+        .new_reg_4(freelist_reg_4), .new_reg_5(freelist_reg_5),
+        .new_reg_6(freelist_reg_6), .new_reg_7(freelist_reg_7),
+        .valid_0(), .valid_1(), .valid_2(), .valid_3(),
+        .valid_4(), .valid_5(), .valid_6(), .valid_7(),
+        .free_0(commit_valid[0]), .free_1(commit_valid[1]),
+        .free_2(commit_valid[2]), .free_3(commit_valid[3]),
+        .free_4(commit_valid[4]), .free_5(commit_valid[5]),
+        .free_6(commit_valid[6]), .free_7(commit_valid[7]),
+        .freed_reg_0(commit_prd[6:0]), .freed_reg_1(commit_prd[13:7]),
+        .freed_reg_2(commit_prd[20:14]), .freed_reg_3(commit_prd[27:21]),
+        .freed_reg_4(commit_prd[34:28]), .freed_reg_5(commit_prd[41:35]),
+        .freed_reg_6(commit_prd[48:42]), .freed_reg_7(commit_prd[55:49]),
+        .free_count(freelist_count),
+        .empty(freelist_empty),
+        .full()
+    );
+
+    // Stub ROB allocation (managed by dispatch stage)
+    assign rob_idx_0 = 8'd0; assign rob_idx_1 = 8'd1;
+    assign rob_idx_2 = 8'd2; assign rob_idx_3 = 8'd3;
+    assign rob_idx_4 = 8'd4; assign rob_idx_5 = 8'd5;
+    assign rob_idx_6 = 8'd6; assign rob_idx_7 = 8'd7;
+    assign rob_full_internal = 1'b0;
+
+    // Map outputs (72-bit to 56-bit - truncate)
+    assign rename_uops = f8_uops;
+    assign rename_uop_valid = f8_uop_valid;
+    assign rename_pc = f8_pc;
+    assign rename_valid = f8_valid;
+    assign rename_prs1 = f8_ps1[55:0];
+    assign rename_prs2 = f8_ps2[55:0];
+    assign rename_prs3 = f8_ps3[55:0];
+    assign rename_prd = f8_pd[55:0];
+    assign rename_prd_old = f8_pd_old[55:0];
+endmodule

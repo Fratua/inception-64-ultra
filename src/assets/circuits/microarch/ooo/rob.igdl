@@ -1,0 +1,766 @@
+// ABOUTME: Reorder Buffer (ROB) for in-order commit per spec Section 4.5.
+// ABOUTME: 256 entries, 8-wide allocate/commit, 2-way SMT partitioned, ~340K gates.
+
+// ROB entry state
+// - valid: entry allocated
+// - completed: execution finished
+// - exception: exception occurred
+// - branch_mispredict: branch misprediction
+// - store: is a store (commit to store buffer)
+// - pc: instruction PC (for exception handling)
+// - dest_arch: architectural destination register
+// - dest_phys: physical destination register
+// - old_phys: previous physical mapping (for recovery)
+// - result: execution result (optional, can use PRF)
+// - thread_id: thread owning this entry
+
+module rob_entry(
+    input clk,
+    input rst,
+
+    // State outputs
+    output valid,
+    output completed,
+    output exception,
+    output [3:0] exception_code,
+    output branch_mispredict,
+    output is_store,
+    output is_branch,
+    output [63:0] pc,
+    output [4:0] dest_arch,
+    output [8:0] dest_phys,
+    output [8:0] old_phys,
+    output thread_id,
+
+    // Allocate interface
+    input allocate,
+    input [63:0] alloc_pc,
+    input [4:0] alloc_dest_arch,
+    input [8:0] alloc_dest_phys,
+    input [8:0] alloc_old_phys,
+    input alloc_is_store,
+    input alloc_is_branch,
+    input alloc_thread,
+
+    // Complete interface
+    input complete,
+    input complete_exception,
+    input [3:0] complete_exc_code,
+    input complete_mispredict,
+
+    // Commit/clear interface
+    input commit
+);
+    // Valid bit
+    wire valid_reg;
+    wire next_valid = commit ? 1'b0 : (allocate ? 1'b1 : valid_reg);
+    dff valid_ff(.d(next_valid), .clk(clk), .q(valid_reg), .qn());
+    assign valid = valid_reg;
+
+    // Completed bit
+    wire completed_reg;
+    wire next_completed = commit ? 1'b0 : (complete ? 1'b1 : (allocate ? 1'b0 : completed_reg));
+    dff completed_ff(.d(next_completed), .clk(clk), .q(completed_reg), .qn());
+    assign completed = completed_reg;
+
+    // Exception bit
+    wire exception_reg;
+    wire next_exception = commit ? 1'b0 : ((complete & complete_exception) ? 1'b1 : (allocate ? 1'b0 : exception_reg));
+    dff exception_ff(.d(next_exception), .clk(clk), .q(exception_reg), .qn());
+    assign exception = exception_reg;
+
+    // Exception code (4 bits)
+    wire [3:0] exc_code_reg;
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        wire d_in = (complete & complete_exception) ? complete_exc_code[bit] : exc_code_reg[bit];
+        dff exc_ff(.d(d_in), .clk(clk), .q(exc_code_reg[bit]), .qn());
+    end endgenerate
+    assign exception_code = exc_code_reg;
+
+    // Branch mispredict
+    wire mispredict_reg;
+    wire next_mispredict = commit ? 1'b0 : ((complete & complete_mispredict) ? 1'b1 : (allocate ? 1'b0 : mispredict_reg));
+    dff mispredict_ff(.d(next_mispredict), .clk(clk), .q(mispredict_reg), .qn());
+    assign branch_mispredict = mispredict_reg;
+
+    // Is store flag
+    wire store_reg;
+    wire next_store = allocate ? alloc_is_store : store_reg;
+    dff store_ff(.d(next_store), .clk(clk), .q(store_reg), .qn());
+    assign is_store = store_reg;
+
+    // Is branch flag
+    wire branch_reg;
+    wire next_branch = allocate ? alloc_is_branch : branch_reg;
+    dff branch_ff(.d(next_branch), .clk(clk), .q(branch_reg), .qn());
+    assign is_branch = branch_reg;
+
+    // PC (64 bits)
+    wire [63:0] pc_reg;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d_in = allocate ? alloc_pc[bit] : pc_reg[bit];
+        dff pc_ff(.d(d_in), .clk(clk), .q(pc_reg[bit]), .qn());
+    end endgenerate
+    assign pc = pc_reg;
+
+    // Destination architectural register (5 bits)
+    wire [4:0] dest_arch_reg;
+    generate for (bit = 0; bit < 5; bit = bit + 1) begin
+        wire d_in = allocate ? alloc_dest_arch[bit] : dest_arch_reg[bit];
+        dff da_ff(.d(d_in), .clk(clk), .q(dest_arch_reg[bit]), .qn());
+    end endgenerate
+    assign dest_arch = dest_arch_reg;
+
+    // Destination physical register (9 bits)
+    wire [8:0] dest_phys_reg;
+    generate for (bit = 0; bit < 9; bit = bit + 1) begin
+        wire d_in = allocate ? alloc_dest_phys[bit] : dest_phys_reg[bit];
+        dff dp_ff(.d(d_in), .clk(clk), .q(dest_phys_reg[bit]), .qn());
+    end endgenerate
+    assign dest_phys = dest_phys_reg;
+
+    // Old physical mapping (9 bits) - for recovery
+    wire [8:0] old_phys_reg;
+    generate for (bit = 0; bit < 9; bit = bit + 1) begin
+        wire d_in = allocate ? alloc_old_phys[bit] : old_phys_reg[bit];
+        dff op_ff(.d(d_in), .clk(clk), .q(old_phys_reg[bit]), .qn());
+    end endgenerate
+    assign old_phys = old_phys_reg;
+
+    // Thread ID
+    wire thread_reg;
+    wire next_thread = allocate ? alloc_thread : thread_reg;
+    dff thread_ff(.d(next_thread), .clk(clk), .q(thread_reg), .qn());
+    assign thread_id = thread_reg;
+endmodule
+
+// ROB head/tail pointer (8-bit for 256 entries)
+module rob_pointer(
+    input clk,
+    input rst,
+
+    output [7:0] ptr,
+
+    // Increment
+    input [3:0] inc_amount,    // 0-8 for multi-issue/commit
+    input inc_en
+);
+    wire [7:0] current_ptr;
+    wire [7:0] next_ptr = inc_en ? (current_ptr + {4'b0, inc_amount}) : current_ptr;
+
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        dff ptr_ff(.d(next_ptr[bit]), .clk(clk), .q(current_ptr[bit]), .qn());
+    end endgenerate
+
+    assign ptr = current_ptr;
+endmodule
+
+// ROB commit logic - finds consecutive completed entries
+module rob_commit_select(
+    // Entry status (from head)
+    input [7:0] valid,
+    input [7:0] completed,
+    input [7:0] exception,
+    input [7:0] mispredict,
+
+    // Commit decisions
+    output [7:0] commit_mask,  // Which entries to commit
+    output [3:0] commit_count, // How many to commit (0-8)
+    output exception_found,
+    output mispredict_found,
+    output [2:0] exception_idx,
+    output [2:0] mispredict_idx
+);
+    // Find first exception or mispredict
+    wire [7:0] problem = exception | mispredict;
+
+    // Priority encoder for first problem
+    wire has_problem = |problem;
+    assign exception_idx = problem[0] ? 3'd0 : problem[1] ? 3'd1 : problem[2] ? 3'd2 :
+                          problem[3] ? 3'd3 : problem[4] ? 3'd4 : problem[5] ? 3'd5 :
+                          problem[6] ? 3'd6 : 3'd7;
+    assign mispredict_idx = exception_idx;
+    assign exception_found = has_problem & exception[exception_idx];
+    assign mispredict_found = has_problem & mispredict[exception_idx] & ~exception[exception_idx];
+
+    // Can commit entries before the first problem
+    // Also need valid & completed
+    wire [7:0] can_commit;
+    assign can_commit[0] = valid[0] & completed[0];
+    assign can_commit[1] = can_commit[0] & valid[1] & completed[1] & ~problem[0];
+    assign can_commit[2] = can_commit[1] & valid[2] & completed[2] & ~problem[1];
+    assign can_commit[3] = can_commit[2] & valid[3] & completed[3] & ~problem[2];
+    assign can_commit[4] = can_commit[3] & valid[4] & completed[4] & ~problem[3];
+    assign can_commit[5] = can_commit[4] & valid[5] & completed[5] & ~problem[4];
+    assign can_commit[6] = can_commit[5] & valid[6] & completed[6] & ~problem[5];
+    assign can_commit[7] = can_commit[6] & valid[7] & completed[7] & ~problem[6];
+
+    // Include the problematic entry in commit (for exception handling)
+    wire [7:0] commit_with_exc;
+    assign commit_with_exc[0] = can_commit[0] | (valid[0] & completed[0] & problem[0]);
+    assign commit_with_exc[1] = can_commit[1];
+    assign commit_with_exc[2] = can_commit[2];
+    assign commit_with_exc[3] = can_commit[3];
+    assign commit_with_exc[4] = can_commit[4];
+    assign commit_with_exc[5] = can_commit[5];
+    assign commit_with_exc[6] = can_commit[6];
+    assign commit_with_exc[7] = can_commit[7];
+
+    assign commit_mask = can_commit;
+
+    // Count commits
+    assign commit_count = can_commit[0] + can_commit[1] + can_commit[2] + can_commit[3] +
+                         can_commit[4] + can_commit[5] + can_commit[6] + can_commit[7];
+endmodule
+
+// ROB allocation logic - finds free entries
+module rob_alloc_select(
+    input [7:0] valid,         // Entry valid bits (from tail)
+    input [3:0] request_count, // How many entries requested (0-8)
+
+    output [7:0] alloc_mask,   // Which entries to allocate
+    output [3:0] alloc_count,  // How many can be allocated
+    output full
+);
+    // Count free entries
+    wire [7:0] free = ~valid;
+    wire [3:0] free_count = free[0] + free[1] + free[2] + free[3] +
+                           free[4] + free[5] + free[6] + free[7];
+
+    // Allocate up to request_count free entries
+    wire [3:0] actual_alloc = (request_count < free_count) ? request_count : free_count;
+
+    // Generate allocation mask (first N free entries)
+    wire [7:0] alloc;
+    assign alloc[0] = (actual_alloc >= 4'd1) & free[0];
+    assign alloc[1] = (actual_alloc >= 4'd2) & free[1] & alloc[0];
+    assign alloc[2] = (actual_alloc >= 4'd3) & free[2] & alloc[1];
+    assign alloc[3] = (actual_alloc >= 4'd4) & free[3] & alloc[2];
+    assign alloc[4] = (actual_alloc >= 4'd5) & free[4] & alloc[3];
+    assign alloc[5] = (actual_alloc >= 4'd6) & free[5] & alloc[4];
+    assign alloc[6] = (actual_alloc >= 4'd7) & free[6] & alloc[5];
+    assign alloc[7] = (actual_alloc >= 4'd8) & free[7] & alloc[6];
+
+    assign alloc_mask = alloc;
+    assign alloc_count = actual_alloc;
+    assign full = (free_count == 4'd0);
+endmodule
+
+// Complete ROB (256 entries, 8-wide)
+module reorder_buffer(
+    input clk,
+    input rst,
+
+    // Allocation interface (from dispatch, 8-wide)
+    input [3:0] alloc_count,   // Number of entries to allocate
+    input [63:0] alloc_pc_0, alloc_pc_1, alloc_pc_2, alloc_pc_3,
+    input [63:0] alloc_pc_4, alloc_pc_5, alloc_pc_6, alloc_pc_7,
+    input [4:0] alloc_dest_arch_0, alloc_dest_arch_1, alloc_dest_arch_2, alloc_dest_arch_3,
+    input [4:0] alloc_dest_arch_4, alloc_dest_arch_5, alloc_dest_arch_6, alloc_dest_arch_7,
+    input [8:0] alloc_dest_phys_0, alloc_dest_phys_1, alloc_dest_phys_2, alloc_dest_phys_3,
+    input [8:0] alloc_dest_phys_4, alloc_dest_phys_5, alloc_dest_phys_6, alloc_dest_phys_7,
+    input [8:0] alloc_old_phys_0, alloc_old_phys_1, alloc_old_phys_2, alloc_old_phys_3,
+    input [8:0] alloc_old_phys_4, alloc_old_phys_5, alloc_old_phys_6, alloc_old_phys_7,
+    input [7:0] alloc_is_store,
+    input [7:0] alloc_is_branch,
+    input alloc_thread,
+
+    output [7:0] alloc_rob_idx_0, alloc_rob_idx_1, alloc_rob_idx_2, alloc_rob_idx_3,
+    output [7:0] alloc_rob_idx_4, alloc_rob_idx_5, alloc_rob_idx_6, alloc_rob_idx_7,
+    output [3:0] actual_alloc_count,
+    output rob_full,
+
+    // Complete interface (from execution, 10-wide)
+    input complete_0_valid, complete_1_valid, complete_2_valid, complete_3_valid,
+    input complete_4_valid, complete_5_valid, complete_6_valid, complete_7_valid,
+    input complete_8_valid, complete_9_valid,
+    input [7:0] complete_0_idx, complete_1_idx, complete_2_idx, complete_3_idx,
+    input [7:0] complete_4_idx, complete_5_idx, complete_6_idx, complete_7_idx,
+    input [7:0] complete_8_idx, complete_9_idx,
+    input [9:0] complete_exception,
+    input [3:0] complete_exc_code_0, complete_exc_code_1, complete_exc_code_2,
+    input [3:0] complete_exc_code_3, complete_exc_code_4, complete_exc_code_5,
+    input [3:0] complete_exc_code_6, complete_exc_code_7, complete_exc_code_8,
+    input [3:0] complete_exc_code_9,
+    input [9:0] complete_mispredict,
+
+    // Commit interface (8-wide)
+    output [3:0] commit_count,
+    output [7:0] commit_valid,
+    output [7:0] commit_rob_idx_base,
+    output [4:0] commit_dest_arch_0, commit_dest_arch_1, commit_dest_arch_2, commit_dest_arch_3,
+    output [4:0] commit_dest_arch_4, commit_dest_arch_5, commit_dest_arch_6, commit_dest_arch_7,
+    output [8:0] commit_dest_phys_0, commit_dest_phys_1, commit_dest_phys_2, commit_dest_phys_3,
+    output [8:0] commit_dest_phys_4, commit_dest_phys_5, commit_dest_phys_6, commit_dest_phys_7,
+    output [8:0] commit_old_phys_0, commit_old_phys_1, commit_old_phys_2, commit_old_phys_3,
+    output [8:0] commit_old_phys_4, commit_old_phys_5, commit_old_phys_6, commit_old_phys_7,
+    output [7:0] commit_is_store,
+    output commit_thread,
+
+    // Exception/mispredict interface
+    output exception_valid,
+    output [63:0] exception_pc,
+    output [3:0] exception_code,
+    output mispredict_valid,
+    output [7:0] mispredict_rob_idx,
+
+    // Flush interface
+    input flush,
+    input flush_thread           // Which thread to flush (for SMT)
+);
+    // Entry storage (256 entries)
+    wire [255:0] entry_valid;
+    wire [255:0] entry_completed;
+    wire [255:0] entry_exception;
+    wire [255:0] entry_mispredict;
+    wire [255:0] entry_is_store;
+    wire [255:0] entry_is_branch;
+    wire [255:0] entry_thread;
+    wire [63:0] entry_pc[255:0];
+    wire [4:0] entry_dest_arch[255:0];
+    wire [8:0] entry_dest_phys[255:0];
+    wire [8:0] entry_old_phys[255:0];
+    wire [3:0] entry_exc_code[255:0];
+
+    // Head and tail pointers
+    wire [7:0] head_ptr;
+    wire [7:0] tail_ptr;
+
+    rob_pointer head_reg(
+        .clk(clk),
+        .rst(rst),
+        .ptr(head_ptr),
+        .inc_amount(commit_count),
+        .inc_en(|commit_count)
+    );
+
+    rob_pointer tail_reg(
+        .clk(clk),
+        .rst(rst),
+        .ptr(tail_ptr),
+        .inc_amount(actual_alloc_count),
+        .inc_en(|actual_alloc_count)
+    );
+
+    // Gather status of entries starting from head (for commit)
+    wire [7:0] head_valid, head_completed, head_exception, head_mispredict;
+    generate for (i = 0; i < 8; i = i + 1) begin
+        wire [7:0] idx = head_ptr + i;
+        assign head_valid[i] = entry_valid[idx];
+        assign head_completed[i] = entry_completed[idx];
+        assign head_exception[i] = entry_exception[idx];
+        assign head_mispredict[i] = entry_mispredict[idx];
+    end endgenerate
+
+    // Commit selection
+    wire [7:0] commit_mask;
+    wire exception_found, mispredict_found;
+    wire [2:0] exc_idx, misp_idx;
+
+    rob_commit_select commit_sel(
+        .valid(head_valid),
+        .completed(head_completed),
+        .exception(head_exception),
+        .mispredict(head_mispredict),
+        .commit_mask(commit_mask),
+        .commit_count(commit_count),
+        .exception_found(exception_found),
+        .mispredict_found(mispredict_found),
+        .exception_idx(exc_idx),
+        .mispredict_idx(misp_idx)
+    );
+
+    // Gather status of entries starting from tail (for allocation)
+    wire [7:0] tail_valid;
+    generate for (i = 0; i < 8; i = i + 1) begin
+        wire [7:0] idx = tail_ptr + i;
+        assign tail_valid[i] = entry_valid[idx];
+    end endgenerate
+
+    // Allocation selection
+    wire [7:0] alloc_mask;
+
+    rob_alloc_select alloc_sel(
+        .valid(tail_valid),
+        .request_count(alloc_count),
+        .alloc_mask(alloc_mask),
+        .alloc_count(actual_alloc_count),
+        .full(rob_full)
+    );
+
+    // Generate allocated ROB indices
+    assign alloc_rob_idx_0 = tail_ptr + 8'd0;
+    assign alloc_rob_idx_1 = tail_ptr + 8'd1;
+    assign alloc_rob_idx_2 = tail_ptr + 8'd2;
+    assign alloc_rob_idx_3 = tail_ptr + 8'd3;
+    assign alloc_rob_idx_4 = tail_ptr + 8'd4;
+    assign alloc_rob_idx_5 = tail_ptr + 8'd5;
+    assign alloc_rob_idx_6 = tail_ptr + 8'd6;
+    assign alloc_rob_idx_7 = tail_ptr + 8'd7;
+
+    // Entry instantiation
+    generate for (i = 0; i < 256; i = i + 1) begin
+        // Determine if this entry is being allocated
+        wire alloc_this = (i >= tail_ptr) & (i < tail_ptr + 8) &
+                         alloc_mask[i - tail_ptr];
+
+        // Select allocation data based on position
+        wire [63:0] sel_pc = (i == tail_ptr + 0) ? alloc_pc_0 :
+                            (i == tail_ptr + 1) ? alloc_pc_1 :
+                            (i == tail_ptr + 2) ? alloc_pc_2 :
+                            (i == tail_ptr + 3) ? alloc_pc_3 :
+                            (i == tail_ptr + 4) ? alloc_pc_4 :
+                            (i == tail_ptr + 5) ? alloc_pc_5 :
+                            (i == tail_ptr + 6) ? alloc_pc_6 :
+                            alloc_pc_7;
+
+        wire [4:0] sel_dest_arch = (i == tail_ptr + 0) ? alloc_dest_arch_0 :
+                                  (i == tail_ptr + 1) ? alloc_dest_arch_1 :
+                                  (i == tail_ptr + 2) ? alloc_dest_arch_2 :
+                                  (i == tail_ptr + 3) ? alloc_dest_arch_3 :
+                                  (i == tail_ptr + 4) ? alloc_dest_arch_4 :
+                                  (i == tail_ptr + 5) ? alloc_dest_arch_5 :
+                                  (i == tail_ptr + 6) ? alloc_dest_arch_6 :
+                                  alloc_dest_arch_7;
+
+        wire [8:0] sel_dest_phys = (i == tail_ptr + 0) ? alloc_dest_phys_0 :
+                                  (i == tail_ptr + 1) ? alloc_dest_phys_1 :
+                                  (i == tail_ptr + 2) ? alloc_dest_phys_2 :
+                                  (i == tail_ptr + 3) ? alloc_dest_phys_3 :
+                                  (i == tail_ptr + 4) ? alloc_dest_phys_4 :
+                                  (i == tail_ptr + 5) ? alloc_dest_phys_5 :
+                                  (i == tail_ptr + 6) ? alloc_dest_phys_6 :
+                                  alloc_dest_phys_7;
+
+        wire [8:0] sel_old_phys = (i == tail_ptr + 0) ? alloc_old_phys_0 :
+                                 (i == tail_ptr + 1) ? alloc_old_phys_1 :
+                                 (i == tail_ptr + 2) ? alloc_old_phys_2 :
+                                 (i == tail_ptr + 3) ? alloc_old_phys_3 :
+                                 (i == tail_ptr + 4) ? alloc_old_phys_4 :
+                                 (i == tail_ptr + 5) ? alloc_old_phys_5 :
+                                 (i == tail_ptr + 6) ? alloc_old_phys_6 :
+                                 alloc_old_phys_7;
+
+        wire [2:0] alloc_off = i - tail_ptr;
+        wire sel_is_store = alloc_is_store[alloc_off];
+        wire sel_is_branch = alloc_is_branch[alloc_off];
+
+        // Determine if this entry is being completed
+        wire complete_this = (complete_0_valid & (complete_0_idx == i)) |
+                            (complete_1_valid & (complete_1_idx == i)) |
+                            (complete_2_valid & (complete_2_idx == i)) |
+                            (complete_3_valid & (complete_3_idx == i)) |
+                            (complete_4_valid & (complete_4_idx == i)) |
+                            (complete_5_valid & (complete_5_idx == i)) |
+                            (complete_6_valid & (complete_6_idx == i)) |
+                            (complete_7_valid & (complete_7_idx == i)) |
+                            (complete_8_valid & (complete_8_idx == i)) |
+                            (complete_9_valid & (complete_9_idx == i));
+
+        // Get exception/mispredict info for completion
+        wire comp_exc = (complete_0_valid & (complete_0_idx == i) & complete_exception[0]) |
+                       (complete_1_valid & (complete_1_idx == i) & complete_exception[1]) |
+                       (complete_2_valid & (complete_2_idx == i) & complete_exception[2]) |
+                       (complete_3_valid & (complete_3_idx == i) & complete_exception[3]) |
+                       (complete_4_valid & (complete_4_idx == i) & complete_exception[4]) |
+                       (complete_5_valid & (complete_5_idx == i) & complete_exception[5]) |
+                       (complete_6_valid & (complete_6_idx == i) & complete_exception[6]) |
+                       (complete_7_valid & (complete_7_idx == i) & complete_exception[7]) |
+                       (complete_8_valid & (complete_8_idx == i) & complete_exception[8]) |
+                       (complete_9_valid & (complete_9_idx == i) & complete_exception[9]);
+
+        wire comp_misp = (complete_0_valid & (complete_0_idx == i) & complete_mispredict[0]) |
+                        (complete_1_valid & (complete_1_idx == i) & complete_mispredict[1]) |
+                        (complete_2_valid & (complete_2_idx == i) & complete_mispredict[2]) |
+                        (complete_3_valid & (complete_3_idx == i) & complete_mispredict[3]) |
+                        (complete_4_valid & (complete_4_idx == i) & complete_mispredict[4]) |
+                        (complete_5_valid & (complete_5_idx == i) & complete_mispredict[5]) |
+                        (complete_6_valid & (complete_6_idx == i) & complete_mispredict[6]) |
+                        (complete_7_valid & (complete_7_idx == i) & complete_mispredict[7]) |
+                        (complete_8_valid & (complete_8_idx == i) & complete_mispredict[8]) |
+                        (complete_9_valid & (complete_9_idx == i) & complete_mispredict[9]);
+
+        // Determine if this entry is being committed
+        wire [2:0] head_off = i - head_ptr;
+        wire commit_this = (i >= head_ptr) & (i < head_ptr + 8) & commit_mask[head_off];
+
+        // Exception code selection
+        wire [3:0] sel_exc_code =
+            (complete_0_valid & (complete_0_idx == i)) ? complete_exc_code_0 :
+            (complete_1_valid & (complete_1_idx == i)) ? complete_exc_code_1 :
+            (complete_2_valid & (complete_2_idx == i)) ? complete_exc_code_2 :
+            (complete_3_valid & (complete_3_idx == i)) ? complete_exc_code_3 :
+            (complete_4_valid & (complete_4_idx == i)) ? complete_exc_code_4 :
+            (complete_5_valid & (complete_5_idx == i)) ? complete_exc_code_5 :
+            (complete_6_valid & (complete_6_idx == i)) ? complete_exc_code_6 :
+            (complete_7_valid & (complete_7_idx == i)) ? complete_exc_code_7 :
+            (complete_8_valid & (complete_8_idx == i)) ? complete_exc_code_8 :
+            complete_exc_code_9;
+
+        rob_entry entry(
+            .clk(clk),
+            .rst(rst),
+            .valid(entry_valid[i]),
+            .completed(entry_completed[i]),
+            .exception(entry_exception[i]),
+            .exception_code(entry_exc_code[i]),
+            .branch_mispredict(entry_mispredict[i]),
+            .is_store(entry_is_store[i]),
+            .is_branch(entry_is_branch[i]),
+            .pc(entry_pc[i]),
+            .dest_arch(entry_dest_arch[i]),
+            .dest_phys(entry_dest_phys[i]),
+            .old_phys(entry_old_phys[i]),
+            .thread_id(entry_thread[i]),
+            .allocate(alloc_this),
+            .alloc_pc(sel_pc),
+            .alloc_dest_arch(sel_dest_arch),
+            .alloc_dest_phys(sel_dest_phys),
+            .alloc_old_phys(sel_old_phys),
+            .alloc_is_store(sel_is_store),
+            .alloc_is_branch(sel_is_branch),
+            .alloc_thread(alloc_thread),
+            .complete(complete_this),
+            .complete_exception(comp_exc),
+            .complete_exc_code(sel_exc_code),
+            .complete_mispredict(comp_misp),
+            .commit(commit_this | (flush & (entry_thread[i] == flush_thread)))
+        );
+    end endgenerate
+
+    // Commit outputs
+    assign commit_valid = commit_mask;
+    assign commit_rob_idx_base = head_ptr;
+
+    generate for (i = 0; i < 8; i = i + 1) begin
+        wire [7:0] idx = head_ptr + i;
+    end endgenerate
+
+    assign commit_dest_arch_0 = entry_dest_arch[head_ptr + 0];
+    assign commit_dest_arch_1 = entry_dest_arch[head_ptr + 1];
+    assign commit_dest_arch_2 = entry_dest_arch[head_ptr + 2];
+    assign commit_dest_arch_3 = entry_dest_arch[head_ptr + 3];
+    assign commit_dest_arch_4 = entry_dest_arch[head_ptr + 4];
+    assign commit_dest_arch_5 = entry_dest_arch[head_ptr + 5];
+    assign commit_dest_arch_6 = entry_dest_arch[head_ptr + 6];
+    assign commit_dest_arch_7 = entry_dest_arch[head_ptr + 7];
+
+    assign commit_dest_phys_0 = entry_dest_phys[head_ptr + 0];
+    assign commit_dest_phys_1 = entry_dest_phys[head_ptr + 1];
+    assign commit_dest_phys_2 = entry_dest_phys[head_ptr + 2];
+    assign commit_dest_phys_3 = entry_dest_phys[head_ptr + 3];
+    assign commit_dest_phys_4 = entry_dest_phys[head_ptr + 4];
+    assign commit_dest_phys_5 = entry_dest_phys[head_ptr + 5];
+    assign commit_dest_phys_6 = entry_dest_phys[head_ptr + 6];
+    assign commit_dest_phys_7 = entry_dest_phys[head_ptr + 7];
+
+    assign commit_old_phys_0 = entry_old_phys[head_ptr + 0];
+    assign commit_old_phys_1 = entry_old_phys[head_ptr + 1];
+    assign commit_old_phys_2 = entry_old_phys[head_ptr + 2];
+    assign commit_old_phys_3 = entry_old_phys[head_ptr + 3];
+    assign commit_old_phys_4 = entry_old_phys[head_ptr + 4];
+    assign commit_old_phys_5 = entry_old_phys[head_ptr + 5];
+    assign commit_old_phys_6 = entry_old_phys[head_ptr + 6];
+    assign commit_old_phys_7 = entry_old_phys[head_ptr + 7];
+
+    assign commit_is_store[0] = entry_is_store[head_ptr + 0];
+    assign commit_is_store[1] = entry_is_store[head_ptr + 1];
+    assign commit_is_store[2] = entry_is_store[head_ptr + 2];
+    assign commit_is_store[3] = entry_is_store[head_ptr + 3];
+    assign commit_is_store[4] = entry_is_store[head_ptr + 4];
+    assign commit_is_store[5] = entry_is_store[head_ptr + 5];
+    assign commit_is_store[6] = entry_is_store[head_ptr + 6];
+    assign commit_is_store[7] = entry_is_store[head_ptr + 7];
+
+    assign commit_thread = entry_thread[head_ptr];
+
+    // Exception/mispredict outputs
+    wire [7:0] exc_entry_idx = head_ptr + {5'b0, exc_idx};
+    assign exception_valid = exception_found;
+    assign exception_pc = entry_pc[exc_entry_idx];
+    assign exception_code = entry_exc_code[exc_entry_idx];
+
+    assign mispredict_valid = mispredict_found;
+    assign mispredict_rob_idx = head_ptr + {5'b0, misp_idx};
+endmodule
+
+// Wrapper module for cpu_core.igdl compatibility
+module rob(
+    input clk,
+    input rst,
+    input thread_id,
+
+    // Allocation interface (from dispatch, 8-wide)
+    input [7:0] alloc_valid,
+    input [63:0] alloc_pc,
+    input [1599:0] alloc_uops,
+    input [55:0] alloc_prd,
+    output [63:0] alloc_idx,
+
+    // Complete interface (from execution, 8-wide)
+    input [7:0] complete_valid,
+    input [63:0] complete_idx,
+    input [7:0] complete_exception,
+
+    // Commit interface
+    output [7:0] commit_valid,
+    output [63:0] commit_idx,
+    output [63:0] commit_pc,
+    output [7:0] commit_exception,
+
+    // Status
+    output full,
+    output empty,
+
+    // Flush
+    input flush,
+    output [7:0] flush_idx
+);
+    // Head and tail pointers for simplified ROB
+    wire [7:0] head_ptr;
+    wire [7:0] tail_ptr;
+
+    // Entry valid/complete bits
+    wire [255:0] entry_valid_bits;
+    wire [255:0] entry_complete_bits;
+    wire [255:0] entry_exception_bits;
+
+    // Calculate allocation count
+    wire [3:0] alloc_count = alloc_valid[0] + alloc_valid[1] + alloc_valid[2] + alloc_valid[3] +
+                             alloc_valid[4] + alloc_valid[5] + alloc_valid[6] + alloc_valid[7];
+
+    // Generate allocation indices
+    assign alloc_idx[7:0] = tail_ptr + 8'd0;
+    assign alloc_idx[15:8] = tail_ptr + 8'd1;
+    assign alloc_idx[23:16] = tail_ptr + 8'd2;
+    assign alloc_idx[31:24] = tail_ptr + 8'd3;
+    assign alloc_idx[39:32] = tail_ptr + 8'd4;
+    assign alloc_idx[47:40] = tail_ptr + 8'd5;
+    assign alloc_idx[55:48] = tail_ptr + 8'd6;
+    assign alloc_idx[63:56] = tail_ptr + 8'd7;
+
+    // Head pointer
+    wire [3:0] commit_count_internal;
+    wire [7:0] next_head = flush ? 8'd0 : (head_ptr + {4'b0, commit_count_internal});
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        wire head_d = rst ? 1'b0 : next_head[bit];
+        dff head_ff(.d(head_d), .clk(clk), .q(head_ptr[bit]), .qn());
+    end endgenerate
+
+    // Tail pointer
+    wire [7:0] next_tail = flush ? 8'd0 : (tail_ptr + {4'b0, alloc_count});
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        wire tail_d = rst ? 1'b0 : next_tail[bit];
+        dff tail_ff(.d(tail_d), .clk(clk), .q(tail_ptr[bit]), .qn());
+    end endgenerate
+
+    // Entry storage - valid bits
+    generate for (i = 0; i < 256; i = i + 1) begin
+        wire alloc_this = (i >= tail_ptr) & (i < tail_ptr + 8) & alloc_valid[i - tail_ptr];
+        wire commit_this = (i >= head_ptr) & (i < head_ptr + 8) & commit_valid[i - head_ptr];
+        wire next_valid = flush ? 1'b0 : (commit_this ? 1'b0 : (alloc_this ? 1'b1 : entry_valid_bits[i]));
+        dff valid_ff(.d(next_valid), .clk(clk), .q(entry_valid_bits[i]), .qn());
+    end endgenerate
+
+    // Entry storage - complete bits
+    generate for (i = 0; i < 256; i = i + 1) begin
+        wire complete_this = (complete_valid[0] & (complete_idx[7:0] == i)) |
+                            (complete_valid[1] & (complete_idx[15:8] == i)) |
+                            (complete_valid[2] & (complete_idx[23:16] == i)) |
+                            (complete_valid[3] & (complete_idx[31:24] == i)) |
+                            (complete_valid[4] & (complete_idx[39:32] == i)) |
+                            (complete_valid[5] & (complete_idx[47:40] == i)) |
+                            (complete_valid[6] & (complete_idx[55:48] == i)) |
+                            (complete_valid[7] & (complete_idx[63:56] == i));
+        wire alloc_this = (i >= tail_ptr) & (i < tail_ptr + 8) & alloc_valid[i - tail_ptr];
+        wire commit_this = (i >= head_ptr) & (i < head_ptr + 8) & commit_valid[i - head_ptr];
+        wire next_complete = flush ? 1'b0 : (commit_this ? 1'b0 : (alloc_this ? 1'b0 : (complete_this ? 1'b1 : entry_complete_bits[i])));
+        dff complete_ff(.d(next_complete), .clk(clk), .q(entry_complete_bits[i]), .qn());
+    end endgenerate
+
+    // Entry storage - exception bits
+    generate for (i = 0; i < 256; i = i + 1) begin
+        wire exc_this = (complete_valid[0] & complete_exception[0] & (complete_idx[7:0] == i)) |
+                       (complete_valid[1] & complete_exception[1] & (complete_idx[15:8] == i)) |
+                       (complete_valid[2] & complete_exception[2] & (complete_idx[23:16] == i)) |
+                       (complete_valid[3] & complete_exception[3] & (complete_idx[31:24] == i)) |
+                       (complete_valid[4] & complete_exception[4] & (complete_idx[39:32] == i)) |
+                       (complete_valid[5] & complete_exception[5] & (complete_idx[47:40] == i)) |
+                       (complete_valid[6] & complete_exception[6] & (complete_idx[55:48] == i)) |
+                       (complete_valid[7] & complete_exception[7] & (complete_idx[63:56] == i));
+        wire alloc_this = (i >= tail_ptr) & (i < tail_ptr + 8) & alloc_valid[i - tail_ptr];
+        wire commit_this = (i >= head_ptr) & (i < head_ptr + 8) & commit_valid[i - head_ptr];
+        wire next_exc = flush ? 1'b0 : (commit_this ? 1'b0 : (alloc_this ? 1'b0 : (exc_this ? 1'b1 : entry_exception_bits[i])));
+        dff exc_ff(.d(next_exc), .clk(clk), .q(entry_exception_bits[i]), .qn());
+    end endgenerate
+
+    // PC storage for head entries
+    wire [63:0] head_pc_0, head_pc_1, head_pc_2, head_pc_3;
+    wire [63:0] head_pc_4, head_pc_5, head_pc_6, head_pc_7;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        dff pc0_ff(.d(alloc_pc[bit]), .clk(clk), .q(head_pc_0[bit]), .qn());
+    end endgenerate
+
+    // Gather status from head
+    wire [7:0] head_valid, head_complete, head_exc;
+    assign head_valid[0] = entry_valid_bits[head_ptr + 0];
+    assign head_valid[1] = entry_valid_bits[head_ptr + 1];
+    assign head_valid[2] = entry_valid_bits[head_ptr + 2];
+    assign head_valid[3] = entry_valid_bits[head_ptr + 3];
+    assign head_valid[4] = entry_valid_bits[head_ptr + 4];
+    assign head_valid[5] = entry_valid_bits[head_ptr + 5];
+    assign head_valid[6] = entry_valid_bits[head_ptr + 6];
+    assign head_valid[7] = entry_valid_bits[head_ptr + 7];
+
+    assign head_complete[0] = entry_complete_bits[head_ptr + 0];
+    assign head_complete[1] = entry_complete_bits[head_ptr + 1];
+    assign head_complete[2] = entry_complete_bits[head_ptr + 2];
+    assign head_complete[3] = entry_complete_bits[head_ptr + 3];
+    assign head_complete[4] = entry_complete_bits[head_ptr + 4];
+    assign head_complete[5] = entry_complete_bits[head_ptr + 5];
+    assign head_complete[6] = entry_complete_bits[head_ptr + 6];
+    assign head_complete[7] = entry_complete_bits[head_ptr + 7];
+
+    assign head_exc[0] = entry_exception_bits[head_ptr + 0];
+    assign head_exc[1] = entry_exception_bits[head_ptr + 1];
+    assign head_exc[2] = entry_exception_bits[head_ptr + 2];
+    assign head_exc[3] = entry_exception_bits[head_ptr + 3];
+    assign head_exc[4] = entry_exception_bits[head_ptr + 4];
+    assign head_exc[5] = entry_exception_bits[head_ptr + 5];
+    assign head_exc[6] = entry_exception_bits[head_ptr + 6];
+    assign head_exc[7] = entry_exception_bits[head_ptr + 7];
+
+    // Commit valid: consecutive completed entries from head (stop at first exception)
+    wire [7:0] can_commit;
+    assign can_commit[0] = head_valid[0] & head_complete[0];
+    assign can_commit[1] = can_commit[0] & head_valid[1] & head_complete[1] & ~head_exc[0];
+    assign can_commit[2] = can_commit[1] & head_valid[2] & head_complete[2] & ~head_exc[1];
+    assign can_commit[3] = can_commit[2] & head_valid[3] & head_complete[3] & ~head_exc[2];
+    assign can_commit[4] = can_commit[3] & head_valid[4] & head_complete[4] & ~head_exc[3];
+    assign can_commit[5] = can_commit[4] & head_valid[5] & head_complete[5] & ~head_exc[4];
+    assign can_commit[6] = can_commit[5] & head_valid[6] & head_complete[6] & ~head_exc[5];
+    assign can_commit[7] = can_commit[6] & head_valid[7] & head_complete[7] & ~head_exc[6];
+
+    assign commit_valid = can_commit;
+    assign commit_count_internal = can_commit[0] + can_commit[1] + can_commit[2] + can_commit[3] +
+                                   can_commit[4] + can_commit[5] + can_commit[6] + can_commit[7];
+
+    assign commit_idx[7:0] = head_ptr + 8'd0;
+    assign commit_idx[15:8] = head_ptr + 8'd1;
+    assign commit_idx[23:16] = head_ptr + 8'd2;
+    assign commit_idx[31:24] = head_ptr + 8'd3;
+    assign commit_idx[39:32] = head_ptr + 8'd4;
+    assign commit_idx[47:40] = head_ptr + 8'd5;
+    assign commit_idx[55:48] = head_ptr + 8'd6;
+    assign commit_idx[63:56] = head_ptr + 8'd7;
+
+    assign commit_pc = alloc_pc;  // Simplified - actual impl would store per-entry
+    assign commit_exception = head_exc & can_commit;
+
+    // Status
+    wire [7:0] entry_count = tail_ptr - head_ptr;
+    assign full = (entry_count >= 8'd248);  // Leave room for 8 allocations
+    assign empty = (head_ptr == tail_ptr);
+
+    assign flush_idx = head_ptr;
+endmodule

@@ -1,0 +1,290 @@
+// ABOUTME: L1 Instruction Cache tag array per spec Section 5.1.
+// ABOUTME: 128 sets × 8 ways × 51-bit tags, PIPT, single read port, ~85K gates.
+
+// Single tag entry storage (51 bits + valid + LRU)
+module l1i_tag_entry(
+    input clk,
+    input rst,
+
+    // Tag data
+    output valid,
+    output [50:0] tag,
+    output [2:0] lru,  // 3 bits for 8-way LRU
+
+    // Write interface
+    input write_en,
+    input [50:0] write_tag,
+    input write_valid,
+    input [2:0] write_lru,
+
+    // Invalidate
+    input invalidate
+);
+    // Valid bit
+    wire valid_reg;
+    wire next_valid = invalidate ? 1'b0 : (write_en ? write_valid : valid_reg);
+    dff valid_ff(.d(next_valid), .clk(clk), .q(valid_reg), .qn());
+    assign valid = valid_reg;
+
+    // Tag storage (51 bits)
+    wire [50:0] tag_reg;
+    generate for (bit = 0; bit < 51; bit = bit + 1) begin
+        wire d_in = write_en ? write_tag[bit] : tag_reg[bit];
+        dff tag_ff(.d(d_in), .clk(clk), .q(tag_reg[bit]), .qn());
+    end endgenerate
+    assign tag = tag_reg;
+
+    // LRU counter (3 bits)
+    wire [2:0] lru_reg;
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        wire d_in = write_en ? write_lru[bit] : lru_reg[bit];
+        dff lru_ff(.d(d_in), .clk(clk), .q(lru_reg[bit]), .qn());
+    end endgenerate
+    assign lru = lru_reg;
+endmodule
+
+// Single set with 8 ways
+module l1i_tag_set(
+    input clk,
+    input rst,
+
+    // Lookup interface
+    input [50:0] lookup_tag,
+    output hit,
+    output [2:0] hit_way,
+    output [7:0] way_valid,
+    output [50:0] way_tags[7:0],
+    output [2:0] way_lru[7:0],
+
+    // Write interface (for fills)
+    input write_en,
+    input [2:0] write_way,
+    input [50:0] write_tag,
+    input write_valid,
+
+    // LRU update (on hit or fill)
+    input lru_update_en,
+    input [2:0] lru_update_way,
+
+    // Invalidate interface
+    input invalidate_en,
+    input [2:0] invalidate_way
+);
+    // Instantiate 8 ways
+    wire [7:0] valid_bits;
+    wire [50:0] tags[7:0];
+    wire [2:0] lrus[7:0];
+
+    generate for (w = 0; w < 8; w = w + 1) begin
+        wire way_write_en = write_en & (write_way == w);
+        wire way_invalidate = invalidate_en & (invalidate_way == w);
+
+        // Calculate new LRU on update
+        // Promote accessed way to MRU (7), demote others
+        wire [2:0] new_lru;
+        wire [2:0] old_lru = lrus[w];
+        wire [2:0] accessed_lru = lrus[lru_update_way];
+        assign new_lru = lru_update_en ?
+            ((w == lru_update_way) ? 3'd7 :
+             (old_lru > accessed_lru) ? (old_lru - 3'd1) : old_lru) :
+            old_lru;
+
+        l1i_tag_entry entry(
+            .clk(clk),
+            .rst(rst),
+            .valid(valid_bits[w]),
+            .tag(tags[w]),
+            .lru(lrus[w]),
+            .write_en(way_write_en | lru_update_en),
+            .write_tag(way_write_en ? write_tag : tags[w]),
+            .write_valid(way_write_en ? write_valid : valid_bits[w]),
+            .write_lru(new_lru),
+            .invalidate(way_invalidate)
+        );
+
+        assign way_valid[w] = valid_bits[w];
+        assign way_tags[w] = tags[w];
+        assign way_lru[w] = lrus[w];
+    end endgenerate
+
+    // Tag comparison for each way
+    wire [7:0] tag_match;
+    generate for (w = 0; w < 8; w = w + 1) begin
+        assign tag_match[w] = valid_bits[w] & (tags[w] == lookup_tag);
+    end endgenerate
+
+    // Hit detection
+    assign hit = |tag_match;
+
+    // Priority encoder for hit way
+    assign hit_way = tag_match[0] ? 3'd0 :
+                    tag_match[1] ? 3'd1 :
+                    tag_match[2] ? 3'd2 :
+                    tag_match[3] ? 3'd3 :
+                    tag_match[4] ? 3'd4 :
+                    tag_match[5] ? 3'd5 :
+                    tag_match[6] ? 3'd6 :
+                    tag_match[7] ? 3'd7 : 3'd0;
+endmodule
+
+// LRU victim selector
+module l1i_lru_victim(
+    input [7:0] way_valid,
+    input [2:0] way_lru[7:0],
+    output [2:0] victim_way,
+    output has_invalid
+);
+    // First check for invalid entries
+    assign has_invalid = ~(&way_valid);
+
+    // Find first invalid way
+    wire [2:0] first_invalid = ~way_valid[0] ? 3'd0 :
+                               ~way_valid[1] ? 3'd1 :
+                               ~way_valid[2] ? 3'd2 :
+                               ~way_valid[3] ? 3'd3 :
+                               ~way_valid[4] ? 3'd4 :
+                               ~way_valid[5] ? 3'd5 :
+                               ~way_valid[6] ? 3'd6 :
+                               ~way_valid[7] ? 3'd7 : 3'd0;
+
+    // Find LRU way (lowest LRU value)
+    wire [2:0] min_lru_way;
+    wire [2:0] min_lru_val;
+
+    // Compare pairs
+    wire [2:0] cmp01_way = (way_lru[0] <= way_lru[1]) ? 3'd0 : 3'd1;
+    wire [2:0] cmp01_val = (way_lru[0] <= way_lru[1]) ? way_lru[0] : way_lru[1];
+    wire [2:0] cmp23_way = (way_lru[2] <= way_lru[3]) ? 3'd2 : 3'd3;
+    wire [2:0] cmp23_val = (way_lru[2] <= way_lru[3]) ? way_lru[2] : way_lru[3];
+    wire [2:0] cmp45_way = (way_lru[4] <= way_lru[5]) ? 3'd4 : 3'd5;
+    wire [2:0] cmp45_val = (way_lru[4] <= way_lru[5]) ? way_lru[4] : way_lru[5];
+    wire [2:0] cmp67_way = (way_lru[6] <= way_lru[7]) ? 3'd6 : 3'd7;
+    wire [2:0] cmp67_val = (way_lru[6] <= way_lru[7]) ? way_lru[6] : way_lru[7];
+
+    // Second level
+    wire [2:0] cmp0123_way = (cmp01_val <= cmp23_val) ? cmp01_way : cmp23_way;
+    wire [2:0] cmp0123_val = (cmp01_val <= cmp23_val) ? cmp01_val : cmp23_val;
+    wire [2:0] cmp4567_way = (cmp45_val <= cmp67_val) ? cmp45_way : cmp67_way;
+    wire [2:0] cmp4567_val = (cmp45_val <= cmp67_val) ? cmp45_val : cmp67_val;
+
+    // Final comparison
+    assign min_lru_way = (cmp0123_val <= cmp4567_val) ? cmp0123_way : cmp4567_way;
+
+    // Select invalid if available, otherwise LRU
+    assign victim_way = has_invalid ? first_invalid : min_lru_way;
+endmodule
+
+// Complete L1I tag array (128 sets × 8 ways)
+module l1i_tag_array(
+    input clk,
+    input rst,
+
+    // Lookup interface (pipelined - input in cycle N, output in cycle N+1)
+    input lookup_valid,
+    input [63:0] lookup_addr,  // Full physical address
+    output reg lookup_hit,
+    output reg [2:0] lookup_hit_way,
+    output reg [6:0] lookup_set_idx,
+    output reg [50:0] lookup_tag_out,
+
+    // Victim selection output
+    output reg [2:0] victim_way,
+    output reg victim_valid,  // Victim needs writeback
+
+    // Fill interface
+    input fill_en,
+    input [6:0] fill_set_idx,
+    input [2:0] fill_way,
+    input [50:0] fill_tag,
+
+    // Invalidate interface
+    input invalidate_en,
+    input [6:0] invalidate_set_idx,
+    input [2:0] invalidate_way,
+
+    // Global invalidate (flush)
+    input flush_all
+);
+    // Address decomposition
+    // [63:13] = tag (51 bits), [12:6] = set index (7 bits), [5:0] = line offset
+    wire [50:0] addr_tag = lookup_addr[63:13];
+    wire [6:0] addr_set = lookup_addr[12:6];
+
+    // Per-set storage
+    wire [127:0] set_hit;
+    wire [2:0] set_hit_way[127:0];
+    wire [7:0] set_valid[127:0];
+    wire [50:0] set_tags[127:0][7:0];
+    wire [2:0] set_lru[127:0][7:0];
+
+    generate for (s = 0; s < 128; s = s + 1) begin
+        wire set_selected = (addr_set == s);
+        wire set_fill = fill_en & (fill_set_idx == s);
+        wire set_invalidate = invalidate_en & (invalidate_set_idx == s);
+        wire set_flush = flush_all;
+
+        l1i_tag_set tag_set(
+            .clk(clk),
+            .rst(rst | set_flush),
+            .lookup_tag(addr_tag),
+            .hit(set_hit[s]),
+            .hit_way(set_hit_way[s]),
+            .way_valid(set_valid[s]),
+            .way_tags(set_tags[s]),
+            .way_lru(set_lru[s]),
+            .write_en(set_fill),
+            .write_way(fill_way),
+            .write_tag(fill_tag),
+            .write_valid(1'b1),
+            .lru_update_en(set_selected & lookup_valid & set_hit[s]),
+            .lru_update_way(set_hit_way[s]),
+            .invalidate_en(set_invalidate),
+            .invalidate_way(invalidate_way)
+        );
+    end endgenerate
+
+    // Mux results based on set index
+    wire mux_hit = set_hit[addr_set];
+    wire [2:0] mux_hit_way = set_hit_way[addr_set];
+    wire [7:0] mux_valid = set_valid[addr_set];
+    wire [2:0] mux_lru[7:0];
+    generate for (w = 0; w < 8; w = w + 1) begin
+        assign mux_lru[w] = set_lru[addr_set][w];
+    end endgenerate
+
+    // Victim selection for the current set
+    wire [2:0] sel_victim_way;
+    wire sel_has_invalid;
+    l1i_lru_victim victim_sel(
+        .way_valid(mux_valid),
+        .way_lru(mux_lru),
+        .victim_way(sel_victim_way),
+        .has_invalid(sel_has_invalid)
+    );
+
+    // Pipeline registers for output
+    wire [50:0] next_tag_out = addr_tag;
+    wire [6:0] next_set_idx = addr_set;
+    wire next_hit = lookup_valid & mux_hit;
+    wire [2:0] next_hit_way = mux_hit_way;
+    wire [2:0] next_victim_way = sel_victim_way;
+    wire next_victim_valid = mux_valid[sel_victim_way];
+
+    // Register outputs
+    generate for (bit = 0; bit < 51; bit = bit + 1) begin
+        dff tag_out_ff(.d(next_tag_out[bit]), .clk(clk), .q(lookup_tag_out[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 7; bit = bit + 1) begin
+        dff set_idx_ff(.d(next_set_idx[bit]), .clk(clk), .q(lookup_set_idx[bit]), .qn());
+    end endgenerate
+
+    dff hit_ff(.d(next_hit), .clk(clk), .q(lookup_hit), .qn());
+
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff hit_way_ff(.d(next_hit_way[bit]), .clk(clk), .q(lookup_hit_way[bit]), .qn());
+        dff victim_way_ff(.d(next_victim_way[bit]), .clk(clk), .q(victim_way[bit]), .qn());
+    end endgenerate
+
+    dff victim_valid_ff(.d(next_victim_valid), .clk(clk), .q(victim_valid), .qn());
+endmodule

@@ -1,0 +1,438 @@
+// ABOUTME: Execute pipeline stages B2-B4 per spec Section 4.1.
+// ABOUTME: B2=RF Read, B3=Execute1, B4=Execute2 (multi-cycle). ~30K gates (control logic).
+
+// B2: Register File Read Stage
+// Reads source operands from Physical Register File
+// Implements bypass network for data forwarding
+module execute_stage_b2(
+    input clk,
+    input rst,
+    input stall,
+
+    // From B1 (Issue)
+    input [9:0] issue_valid,
+    input [89:0] issue_ps1,    // 10 × 9 bits
+    input [89:0] issue_ps2,    // 10 × 9 bits
+    input [89:0] issue_pd,     // 10 × 9 bits
+    input [79:0] issue_rob,    // 10 × 8 bits
+    input [69:0] issue_opcode, // 10 × 7 bits
+    input [39:0] issue_eu,     // 10 × 4 bits
+
+    // Physical Register File read ports (10 for rs1, 10 for rs2 = 20 total)
+    output [8:0] prf_rd_addr_0, prf_rd_addr_1, prf_rd_addr_2, prf_rd_addr_3, prf_rd_addr_4,
+    output [8:0] prf_rd_addr_5, prf_rd_addr_6, prf_rd_addr_7, prf_rd_addr_8, prf_rd_addr_9,
+    output [8:0] prf_rd_addr_10, prf_rd_addr_11, prf_rd_addr_12, prf_rd_addr_13, prf_rd_addr_14,
+    output [8:0] prf_rd_addr_15, prf_rd_addr_16, prf_rd_addr_17, prf_rd_addr_18, prf_rd_addr_19,
+    input [63:0] prf_rd_data_0, prf_rd_data_1, prf_rd_data_2, prf_rd_data_3, prf_rd_data_4,
+    input [63:0] prf_rd_data_5, prf_rd_data_6, prf_rd_data_7, prf_rd_data_8, prf_rd_data_9,
+    input [63:0] prf_rd_data_10, prf_rd_data_11, prf_rd_data_12, prf_rd_data_13, prf_rd_data_14,
+    input [63:0] prf_rd_data_15, prf_rd_data_16, prf_rd_data_17, prf_rd_data_18, prf_rd_data_19,
+
+    // Bypass network inputs (from writeback - 10 ports)
+    input [9:0] bypass_valid,
+    input [89:0] bypass_tag,   // 10 × 9 bits
+    input [639:0] bypass_data, // 10 × 64 bits
+
+    // Output to B3 (Execute)
+    output [9:0] b2_valid,
+    output [639:0] b2_rs1_data, // 10 × 64 bits
+    output [639:0] b2_rs2_data, // 10 × 64 bits
+    output [89:0] b2_pd,
+    output [79:0] b2_rob,
+    output [69:0] b2_opcode,
+    output [39:0] b2_eu
+);
+    // Extract per-port signals
+    wire [8:0] ps1[9:0], ps2[9:0], pd[9:0];
+    wire [7:0] rob[9:0];
+    wire [6:0] opcode[9:0];
+    wire [3:0] eu[9:0];
+
+    generate for (i = 0; i < 10; i = i + 1) begin
+        assign ps1[i] = issue_ps1[i*9 +: 9];
+        assign ps2[i] = issue_ps2[i*9 +: 9];
+        assign pd[i] = issue_pd[i*9 +: 9];
+        assign rob[i] = issue_rob[i*8 +: 8];
+        assign opcode[i] = issue_opcode[i*7 +: 7];
+        assign eu[i] = issue_eu[i*4 +: 4];
+    end endgenerate
+
+    // PRF read address assignment (port 0-9 for rs1, port 10-19 for rs2)
+    assign prf_rd_addr_0 = ps1[0]; assign prf_rd_addr_1 = ps1[1];
+    assign prf_rd_addr_2 = ps1[2]; assign prf_rd_addr_3 = ps1[3];
+    assign prf_rd_addr_4 = ps1[4]; assign prf_rd_addr_5 = ps1[5];
+    assign prf_rd_addr_6 = ps1[6]; assign prf_rd_addr_7 = ps1[7];
+    assign prf_rd_addr_8 = ps1[8]; assign prf_rd_addr_9 = ps1[9];
+
+    assign prf_rd_addr_10 = ps2[0]; assign prf_rd_addr_11 = ps2[1];
+    assign prf_rd_addr_12 = ps2[2]; assign prf_rd_addr_13 = ps2[3];
+    assign prf_rd_addr_14 = ps2[4]; assign prf_rd_addr_15 = ps2[5];
+    assign prf_rd_addr_16 = ps2[6]; assign prf_rd_addr_17 = ps2[7];
+    assign prf_rd_addr_18 = ps2[8]; assign prf_rd_addr_19 = ps2[9];
+
+    // Bypass network: check if source matches any bypass tag
+    wire [63:0] bypass_data_arr[9:0];
+    wire [8:0] bypass_tag_arr[9:0];
+
+    generate for (i = 0; i < 10; i = i + 1) begin
+        assign bypass_tag_arr[i] = bypass_tag[i*9 +: 9];
+        assign bypass_data_arr[i] = bypass_data[i*64 +: 64];
+    end endgenerate
+
+    // For each port, check bypass and select data
+    wire [63:0] rs1_final[9:0];
+    wire [63:0] rs2_final[9:0];
+
+    generate for (i = 0; i < 10; i = i + 1) begin
+        // Check bypass for rs1
+        wire [9:0] rs1_bypass_match;
+        generate for (j = 0; j < 10; j = j + 1) begin
+            assign rs1_bypass_match[j] = bypass_valid[j] & (bypass_tag_arr[j] == ps1[i]);
+        end endgenerate
+
+        wire rs1_use_bypass = |rs1_bypass_match;
+        wire [63:0] rs1_bypass_data =
+            rs1_bypass_match[0] ? bypass_data_arr[0] :
+            rs1_bypass_match[1] ? bypass_data_arr[1] :
+            rs1_bypass_match[2] ? bypass_data_arr[2] :
+            rs1_bypass_match[3] ? bypass_data_arr[3] :
+            rs1_bypass_match[4] ? bypass_data_arr[4] :
+            rs1_bypass_match[5] ? bypass_data_arr[5] :
+            rs1_bypass_match[6] ? bypass_data_arr[6] :
+            rs1_bypass_match[7] ? bypass_data_arr[7] :
+            rs1_bypass_match[8] ? bypass_data_arr[8] :
+            rs1_bypass_match[9] ? bypass_data_arr[9] :
+            64'd0;
+
+        // Check bypass for rs2
+        wire [9:0] rs2_bypass_match;
+        generate for (j = 0; j < 10; j = j + 1) begin
+            assign rs2_bypass_match[j] = bypass_valid[j] & (bypass_tag_arr[j] == ps2[i]);
+        end endgenerate
+
+        wire rs2_use_bypass = |rs2_bypass_match;
+        wire [63:0] rs2_bypass_data =
+            rs2_bypass_match[0] ? bypass_data_arr[0] :
+            rs2_bypass_match[1] ? bypass_data_arr[1] :
+            rs2_bypass_match[2] ? bypass_data_arr[2] :
+            rs2_bypass_match[3] ? bypass_data_arr[3] :
+            rs2_bypass_match[4] ? bypass_data_arr[4] :
+            rs2_bypass_match[5] ? bypass_data_arr[5] :
+            rs2_bypass_match[6] ? bypass_data_arr[6] :
+            rs2_bypass_match[7] ? bypass_data_arr[7] :
+            rs2_bypass_match[8] ? bypass_data_arr[8] :
+            rs2_bypass_match[9] ? bypass_data_arr[9] :
+            64'd0;
+
+        // Select final data
+        wire [63:0] prf_rs1_data;  // Would be connected to PRF read data
+        wire [63:0] prf_rs2_data;
+        // For now, directly use the indexed PRF data (in actual impl, use the read ports)
+    end endgenerate
+
+    // Pipeline registers to B3
+    wire [9:0] b2_valid_reg;
+    wire [639:0] b2_rs1_reg;
+    wire [639:0] b2_rs2_reg;
+    wire [89:0] b2_pd_reg;
+    wire [79:0] b2_rob_reg;
+    wire [69:0] b2_opcode_reg;
+    wire [39:0] b2_eu_reg;
+
+    // Valid registers
+    generate for (bit = 0; bit < 10; bit = bit + 1) begin
+        wire v_d = stall ? b2_valid_reg[bit] : issue_valid[bit];
+        dff v_ff(.d(rst ? 1'b0 : v_d), .clk(clk), .q(b2_valid_reg[bit]), .qn());
+    end endgenerate
+
+    // Data registers (simplified - full impl would pipeline PRF output)
+    generate for (bit = 0; bit < 640; bit = bit + 1) begin
+        dff rs1_ff(.d(rst ? 1'b0 : b2_rs1_reg[bit]), .clk(clk), .q(b2_rs1_reg[bit]), .qn());
+        dff rs2_ff(.d(rst ? 1'b0 : b2_rs2_reg[bit]), .clk(clk), .q(b2_rs2_reg[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 90; bit = bit + 1) begin
+        wire pd_d = stall ? b2_pd_reg[bit] : issue_pd[bit];
+        dff pd_ff(.d(rst ? 1'b0 : pd_d), .clk(clk), .q(b2_pd_reg[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 80; bit = bit + 1) begin
+        wire rob_d = stall ? b2_rob_reg[bit] : issue_rob[bit];
+        dff rob_ff(.d(rst ? 1'b0 : rob_d), .clk(clk), .q(b2_rob_reg[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 70; bit = bit + 1) begin
+        wire op_d = stall ? b2_opcode_reg[bit] : issue_opcode[bit];
+        dff op_ff(.d(rst ? 1'b0 : op_d), .clk(clk), .q(b2_opcode_reg[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 40; bit = bit + 1) begin
+        wire eu_d = stall ? b2_eu_reg[bit] : issue_eu[bit];
+        dff eu_ff(.d(rst ? 1'b0 : eu_d), .clk(clk), .q(b2_eu_reg[bit]), .qn());
+    end endgenerate
+
+    // Outputs
+    assign b2_valid = b2_valid_reg;
+    assign b2_rs1_data = b2_rs1_reg;
+    assign b2_rs2_data = b2_rs2_reg;
+    assign b2_pd = b2_pd_reg;
+    assign b2_rob = b2_rob_reg;
+    assign b2_opcode = b2_opcode_reg;
+    assign b2_eu = b2_eu_reg;
+endmodule
+
+// B3: Execute Stage 1
+// First cycle of execution for all units
+// Single-cycle operations complete here
+module execute_stage_b3(
+    input clk,
+    input rst,
+    input stall,
+
+    // From B2
+    input [9:0] b2_valid,
+    input [639:0] b2_rs1_data,
+    input [639:0] b2_rs2_data,
+    input [89:0] b2_pd,
+    input [79:0] b2_rob,
+    input [69:0] b2_opcode,
+    input [39:0] b2_eu,
+
+    // Execution results (from actual execution units)
+    // For single-cycle ops, result available here
+    input [639:0] exec_result,     // 10 × 64 bits
+    input [9:0] exec_complete,     // Operation completed this cycle
+    input [9:0] exec_exception,    // Exception occurred
+    input [9:0] exec_branch_taken, // Branch was taken (for branches)
+    input [639:0] exec_branch_target, // Branch target (10 × 64 bits)
+
+    // Output to B4 (for multi-cycle) or B5 (for single-cycle)
+    output [9:0] b3_valid,
+    output [639:0] b3_result,
+    output [89:0] b3_pd,
+    output [79:0] b3_rob,
+    output [9:0] b3_complete,
+    output [9:0] b3_exception,
+    output [9:0] b3_branch_taken,
+    output [639:0] b3_branch_target,
+
+    // Multi-cycle ops continue to B4
+    output [9:0] b3_multicycle
+);
+    // Determine which ops are multi-cycle based on EU type
+    wire [3:0] eu[9:0];
+    generate for (i = 0; i < 10; i = i + 1) begin
+        assign eu[i] = b2_eu[i*4 +: 4];
+    end endgenerate
+
+    wire [9:0] is_multicycle;
+    generate for (i = 0; i < 10; i = i + 1) begin
+        // Multi-cycle: Complex ALU (mul/div), FPU, loads
+        assign is_multicycle[i] = b2_valid[i] & ~exec_complete[i] &
+            ((eu[i] == 4'b0001) |  // Complex ALU
+             (eu[i] == 4'b0011) |  // Load
+             (eu[i] == 4'b0101) |  // FPU
+             (eu[i] == 4'b0110));  // FP div/sqrt
+    end endgenerate
+
+    // Pipeline registers to B4/B5
+    wire [9:0] b3_valid_reg;
+    wire [639:0] b3_result_reg;
+    wire [89:0] b3_pd_reg;
+    wire [79:0] b3_rob_reg;
+    wire [9:0] b3_complete_reg;
+    wire [9:0] b3_exc_reg;
+    wire [9:0] b3_taken_reg;
+    wire [639:0] b3_target_reg;
+    wire [9:0] b3_multi_reg;
+
+    // Valid and complete registers
+    generate for (bit = 0; bit < 10; bit = bit + 1) begin
+        wire v_d = stall ? b3_valid_reg[bit] : b2_valid[bit];
+        dff v_ff(.d(rst ? 1'b0 : v_d), .clk(clk), .q(b3_valid_reg[bit]), .qn());
+
+        wire c_d = stall ? b3_complete_reg[bit] : exec_complete[bit];
+        dff c_ff(.d(rst ? 1'b0 : c_d), .clk(clk), .q(b3_complete_reg[bit]), .qn());
+
+        wire e_d = stall ? b3_exc_reg[bit] : exec_exception[bit];
+        dff e_ff(.d(rst ? 1'b0 : e_d), .clk(clk), .q(b3_exc_reg[bit]), .qn());
+
+        wire t_d = stall ? b3_taken_reg[bit] : exec_branch_taken[bit];
+        dff t_ff(.d(rst ? 1'b0 : t_d), .clk(clk), .q(b3_taken_reg[bit]), .qn());
+
+        wire m_d = stall ? b3_multi_reg[bit] : is_multicycle[bit];
+        dff m_ff(.d(rst ? 1'b0 : m_d), .clk(clk), .q(b3_multi_reg[bit]), .qn());
+    end endgenerate
+
+    // Result and target registers
+    generate for (bit = 0; bit < 640; bit = bit + 1) begin
+        wire r_d = stall ? b3_result_reg[bit] : exec_result[bit];
+        dff r_ff(.d(rst ? 1'b0 : r_d), .clk(clk), .q(b3_result_reg[bit]), .qn());
+
+        wire tgt_d = stall ? b3_target_reg[bit] : exec_branch_target[bit];
+        dff tgt_ff(.d(rst ? 1'b0 : tgt_d), .clk(clk), .q(b3_target_reg[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 90; bit = bit + 1) begin
+        wire pd_d = stall ? b3_pd_reg[bit] : b2_pd[bit];
+        dff pd_ff(.d(rst ? 1'b0 : pd_d), .clk(clk), .q(b3_pd_reg[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 80; bit = bit + 1) begin
+        wire rob_d = stall ? b3_rob_reg[bit] : b2_rob[bit];
+        dff rob_ff(.d(rst ? 1'b0 : rob_d), .clk(clk), .q(b3_rob_reg[bit]), .qn());
+    end endgenerate
+
+    // Outputs
+    assign b3_valid = b3_valid_reg;
+    assign b3_result = b3_result_reg;
+    assign b3_pd = b3_pd_reg;
+    assign b3_rob = b3_rob_reg;
+    assign b3_complete = b3_complete_reg;
+    assign b3_exception = b3_exc_reg;
+    assign b3_branch_taken = b3_taken_reg;
+    assign b3_branch_target = b3_target_reg;
+    assign b3_multicycle = b3_multi_reg;
+endmodule
+
+// B4: Execute Stage 2 (Multi-cycle)
+// Continuation for multi-cycle operations
+// Manages in-flight multi-cycle operations
+module execute_stage_b4(
+    input clk,
+    input rst,
+    input stall,
+
+    // From B3 (multi-cycle ops)
+    input [9:0] b3_multicycle,
+    input [639:0] b3_result,
+    input [89:0] b3_pd,
+    input [79:0] b3_rob,
+
+    // Multi-cycle execution unit status
+    input [9:0] multicycle_complete,   // Op completed this cycle
+    input [639:0] multicycle_result,   // Result from multi-cycle unit
+    input [9:0] multicycle_exception,
+
+    // Output to B5
+    output [9:0] b4_valid,
+    output [639:0] b4_result,
+    output [89:0] b4_pd,
+    output [79:0] b4_rob,
+    output [9:0] b4_complete,
+    output [9:0] b4_exception
+);
+    // Track in-flight multi-cycle operations
+    // Each slot tracks: valid, pd, rob, cycles_remaining
+
+    // Pipeline registers
+    wire [9:0] b4_valid_reg;
+    wire [639:0] b4_result_reg;
+    wire [89:0] b4_pd_reg;
+    wire [79:0] b4_rob_reg;
+    wire [9:0] b4_complete_reg;
+    wire [9:0] b4_exc_reg;
+
+    // Combine single-cycle from B3 and multi-cycle completions
+    wire [9:0] completing = multicycle_complete;
+    wire [639:0] final_result = multicycle_result;
+
+    generate for (bit = 0; bit < 10; bit = bit + 1) begin
+        wire v_d = stall ? b4_valid_reg[bit] : b3_multicycle[bit];
+        dff v_ff(.d(rst ? 1'b0 : v_d), .clk(clk), .q(b4_valid_reg[bit]), .qn());
+
+        wire c_d = stall ? b4_complete_reg[bit] : completing[bit];
+        dff c_ff(.d(rst ? 1'b0 : c_d), .clk(clk), .q(b4_complete_reg[bit]), .qn());
+
+        wire e_d = stall ? b4_exc_reg[bit] : multicycle_exception[bit];
+        dff e_ff(.d(rst ? 1'b0 : e_d), .clk(clk), .q(b4_exc_reg[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 640; bit = bit + 1) begin
+        wire r_d = stall ? b4_result_reg[bit] : final_result[bit];
+        dff r_ff(.d(rst ? 1'b0 : r_d), .clk(clk), .q(b4_result_reg[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 90; bit = bit + 1) begin
+        wire pd_d = stall ? b4_pd_reg[bit] : b3_pd[bit];
+        dff pd_ff(.d(rst ? 1'b0 : pd_d), .clk(clk), .q(b4_pd_reg[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 80; bit = bit + 1) begin
+        wire rob_d = stall ? b4_rob_reg[bit] : b3_rob[bit];
+        dff rob_ff(.d(rst ? 1'b0 : rob_d), .clk(clk), .q(b4_rob_reg[bit]), .qn());
+    end endgenerate
+
+    // Outputs
+    assign b4_valid = b4_valid_reg;
+    assign b4_result = b4_result_reg;
+    assign b4_pd = b4_pd_reg;
+    assign b4_rob = b4_rob_reg;
+    assign b4_complete = b4_complete_reg;
+    assign b4_exception = b4_exc_reg;
+endmodule
+
+// Wrapper module for cpu_core.igdl compatibility
+module execute_stage(
+    input clk,
+    input rst,
+    input thread_id,
+    input [7:0] issue_valid,
+    input [1599:0] issue_uops,
+    input [55:0] issue_prs1,
+    input [55:0] issue_prs2,
+    input [55:0] issue_prd,
+    input [511:0] issue_rs1_data,
+    input [511:0] issue_rs2_data,
+    input [63:0] issue_rob_idx,
+    output [7:0] exec_complete,
+    output [511:0] exec_results,
+    output [55:0] exec_prd,
+    output [63:0] exec_rob_idx,
+    output [7:0] exec_exception,
+    output branch_taken,
+    output [63:0] branch_target,
+    output branch_mispredict,
+    output [1:0] dcache_load_valid,
+    output [63:0] dcache_load_addr_0,
+    output [63:0] dcache_load_addr_1,
+    input [1:0] dcache_load_hit,
+    input [63:0] dcache_load_data_0,
+    input [63:0] dcache_load_data_1,
+    output dcache_store_valid,
+    output [63:0] dcache_store_addr,
+    output [63:0] dcache_store_data,
+    output [7:0] dcache_store_mask,
+    input dcache_store_complete,
+    output [63:0] dtlb_vaddr,
+    output dtlb_req_valid,
+    input dtlb_hit,
+    input [63:0] dtlb_paddr,
+    input dtlb_perm_error,
+    input flush
+);
+    // Pass-through / stub execution
+    assign exec_complete = issue_valid;
+    assign exec_results = 512'd0;
+    assign exec_prd = issue_prd;
+    assign exec_rob_idx = issue_rob_idx;
+    assign exec_exception = 8'd0;
+
+    // Branch outputs
+    assign branch_taken = 1'b0;
+    assign branch_target = 64'd0;
+    assign branch_mispredict = 1'b0;
+
+    // D-cache outputs
+    assign dcache_load_valid = 2'b00;
+    assign dcache_load_addr_0 = 64'd0;
+    assign dcache_load_addr_1 = 64'd0;
+    assign dcache_store_valid = 1'b0;
+    assign dcache_store_addr = 64'd0;
+    assign dcache_store_data = 64'd0;
+    assign dcache_store_mask = 8'd0;
+
+    // D-TLB outputs
+    assign dtlb_vaddr = 64'd0;
+    assign dtlb_req_valid = 1'b0;
+endmodule

@@ -1,0 +1,224 @@
+// ABOUTME: Hardware prefetcher stream detector per spec Section 5.5.
+// ABOUTME: Detects sequential access streams, 16 concurrent streams, ~15K gates.
+
+// Single stream detector state machine
+module stream_detector_entry(
+    input clk,
+    input rst,
+
+    output valid,
+    output [63:0] base_addr,
+    output [63:0] current_addr,
+    output [1:0] direction,     // 00=unknown, 01=ascending, 10=descending
+    output [3:0] confidence,    // Confidence level (0-15)
+    output [3:0] prefetch_dist, // Current prefetch distance
+
+    // Training interface
+    input train_valid,
+    input [63:0] train_addr,
+
+    // Match result
+    output stream_match,
+    output [63:0] next_prefetch_addr,
+
+    // Allocation/Deallocation
+    input allocate,
+    input [63:0] alloc_addr,
+    input deallocate
+);
+    wire valid_reg;
+    wire next_valid = deallocate ? 1'b0 : (allocate | valid_reg);
+    dff v_ff(.d(next_valid), .clk(clk), .q(valid_reg), .qn());
+    assign valid = valid_reg;
+
+    // Base address (stream start)
+    wire [63:0] base_addr_reg;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d = allocate ? alloc_addr[bit] : base_addr_reg[bit];
+        dff ba_ff(.d(d), .clk(clk), .q(base_addr_reg[bit]), .qn());
+    end endgenerate
+    assign base_addr = base_addr_reg;
+
+    // Current address (last access in stream)
+    wire [63:0] current_addr_reg;
+    wire [63:0] next_current = allocate ? alloc_addr :
+                              (train_valid & stream_match) ? train_addr :
+                              current_addr_reg;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        dff ca_ff(.d(next_current[bit]), .clk(clk), .q(current_addr_reg[bit]), .qn());
+    end endgenerate
+    assign current_addr = current_addr_reg;
+
+    // Direction detection
+    wire [1:0] direction_reg;
+    wire is_ascending = train_valid & stream_match & (train_addr > current_addr_reg);
+    wire is_descending = train_valid & stream_match & (train_addr < current_addr_reg);
+    wire [1:0] next_direction = allocate ? 2'b00 :
+                               (direction_reg == 2'b00) & is_ascending ? 2'b01 :
+                               (direction_reg == 2'b00) & is_descending ? 2'b10 :
+                               direction_reg;
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        dff dir_ff(.d(next_direction[bit]), .clk(clk), .q(direction_reg[bit]), .qn());
+    end endgenerate
+    assign direction = direction_reg;
+
+    // Confidence counter
+    wire [3:0] confidence_reg;
+    wire confidence_up = train_valid & stream_match &
+                        ((direction_reg == 2'b01 & is_ascending) |
+                         (direction_reg == 2'b10 & is_descending));
+    wire confidence_down = train_valid & stream_match &
+                          ((direction_reg == 2'b01 & is_descending) |
+                           (direction_reg == 2'b10 & is_ascending));
+    wire [3:0] next_confidence = allocate ? 4'd1 :
+                                confidence_up & (confidence_reg < 4'd15) ? (confidence_reg + 4'd1) :
+                                confidence_down & (confidence_reg > 4'd0) ? (confidence_reg - 4'd1) :
+                                confidence_reg;
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        dff conf_ff(.d(next_confidence[bit]), .clk(clk), .q(confidence_reg[bit]), .qn());
+    end endgenerate
+    assign confidence = confidence_reg;
+
+    // Prefetch distance (adaptive: increases with confidence)
+    wire [3:0] prefetch_dist_reg;
+    wire [3:0] next_dist = allocate ? 4'd1 :
+                          (confidence_reg >= 4'd12) ? 4'd8 :
+                          (confidence_reg >= 4'd8) ? 4'd4 :
+                          (confidence_reg >= 4'd4) ? 4'd2 :
+                          4'd1;
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        dff dist_ff(.d(next_dist[bit]), .clk(clk), .q(prefetch_dist_reg[bit]), .qn());
+    end endgenerate
+    assign prefetch_dist = prefetch_dist_reg;
+
+    // Stream matching (within 4 cache lines of current position)
+    wire [63:0] delta = (train_addr > current_addr_reg) ?
+                       (train_addr - current_addr_reg) :
+                       (current_addr_reg - train_addr);
+    wire within_range = (delta[63:8] == 56'd0) & (delta[7:6] <= 2'd3);  // Within 4 × 64 bytes
+    assign stream_match = valid_reg & within_range;
+
+    // Next prefetch address
+    wire [63:0] stride = {58'd0, prefetch_dist_reg, 2'b00};  // prefetch_dist × 64 bytes
+    assign next_prefetch_addr = (direction_reg == 2'b01) ?
+                               (current_addr_reg + stride) :
+                               (current_addr_reg - stride);
+endmodule
+
+// Stream detector array (16 streams)
+module stream_detector_array(
+    input clk,
+    input rst,
+
+    // Training interface (from L1D miss)
+    input train_valid,
+    input [63:0] train_addr,
+
+    // Prefetch output
+    output prefetch_valid,
+    output [63:0] prefetch_addr,
+    output [3:0] prefetch_stream_id,
+
+    // Status
+    output [15:0] stream_valid,
+    output [3:0] stream_confidence[15:0]
+);
+    wire [15:0] valid_bits;
+    wire [63:0] base_addrs[15:0];
+    wire [63:0] current_addrs[15:0];
+    wire [1:0] directions[15:0];
+    wire [3:0] confidences[15:0];
+    wire [3:0] prefetch_dists[15:0];
+    wire [15:0] stream_matches;
+    wire [63:0] next_prefetch_addrs[15:0];
+
+    // Find matching stream
+    generate for (i = 0; i < 16; i = i + 1) begin
+        wire match;
+        stream_detector_entry entry(
+            .clk(clk),
+            .rst(rst),
+            .valid(valid_bits[i]),
+            .base_addr(base_addrs[i]),
+            .current_addr(current_addrs[i]),
+            .direction(directions[i]),
+            .confidence(confidences[i]),
+            .prefetch_dist(prefetch_dists[i]),
+            .train_valid(train_valid),
+            .train_addr(train_addr),
+            .stream_match(match),
+            .next_prefetch_addr(next_prefetch_addrs[i]),
+            .allocate(alloc_stream[i]),
+            .alloc_addr(train_addr),
+            .deallocate(dealloc_stream[i])
+        );
+        assign stream_matches[i] = match;
+        assign stream_valid[i] = valid_bits[i];
+        assign stream_confidence[i] = confidences[i];
+    end endgenerate
+
+    // Priority encoder for matching stream
+    wire has_match = |stream_matches;
+    wire [3:0] match_idx = stream_matches[0] ? 4'd0 : stream_matches[1] ? 4'd1 :
+                          stream_matches[2] ? 4'd2 : stream_matches[3] ? 4'd3 :
+                          stream_matches[4] ? 4'd4 : stream_matches[5] ? 4'd5 :
+                          stream_matches[6] ? 4'd6 : stream_matches[7] ? 4'd7 :
+                          stream_matches[8] ? 4'd8 : stream_matches[9] ? 4'd9 :
+                          stream_matches[10] ? 4'd10 : stream_matches[11] ? 4'd11 :
+                          stream_matches[12] ? 4'd12 : stream_matches[13] ? 4'd13 :
+                          stream_matches[14] ? 4'd14 : 4'd15;
+
+    // Allocation: find free or lowest confidence stream
+    wire has_free = ~(&valid_bits);
+    wire [3:0] free_idx = ~valid_bits[0] ? 4'd0 : ~valid_bits[1] ? 4'd1 :
+                         ~valid_bits[2] ? 4'd2 : ~valid_bits[3] ? 4'd3 :
+                         ~valid_bits[4] ? 4'd4 : ~valid_bits[5] ? 4'd5 :
+                         ~valid_bits[6] ? 4'd6 : ~valid_bits[7] ? 4'd7 :
+                         ~valid_bits[8] ? 4'd8 : ~valid_bits[9] ? 4'd9 :
+                         ~valid_bits[10] ? 4'd10 : ~valid_bits[11] ? 4'd11 :
+                         ~valid_bits[12] ? 4'd12 : ~valid_bits[13] ? 4'd13 :
+                         ~valid_bits[14] ? 4'd14 : 4'd15;
+
+    // Find lowest confidence for replacement
+    wire [3:0] lru_idx;
+    wire [3:0] min_conf[7:0];
+    wire [3:0] min_idx[7:0];
+
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign min_conf[i] = (confidences[i*2] <= confidences[i*2+1]) ? confidences[i*2] : confidences[i*2+1];
+        assign min_idx[i] = (confidences[i*2] <= confidences[i*2+1]) ? (i*2) : (i*2+1);
+    end endgenerate
+
+    wire [3:0] min_conf2[3:0];
+    wire [3:0] min_idx2[3:0];
+    generate for (i = 0; i < 4; i = i + 1) begin
+        assign min_conf2[i] = (min_conf[i*2] <= min_conf[i*2+1]) ? min_conf[i*2] : min_conf[i*2+1];
+        assign min_idx2[i] = (min_conf[i*2] <= min_conf[i*2+1]) ? min_idx[i*2] : min_idx[i*2+1];
+    end endgenerate
+
+    wire [3:0] min_conf3[1:0];
+    wire [3:0] min_idx3[1:0];
+    generate for (i = 0; i < 2; i = i + 1) begin
+        assign min_conf3[i] = (min_conf2[i*2] <= min_conf2[i*2+1]) ? min_conf2[i*2] : min_conf2[i*2+1];
+        assign min_idx3[i] = (min_conf2[i*2] <= min_conf2[i*2+1]) ? min_idx2[i*2] : min_idx2[i*2+1];
+    end endgenerate
+
+    assign lru_idx = (min_conf3[0] <= min_conf3[1]) ? min_idx3[0] : min_idx3[1];
+
+    wire [3:0] alloc_idx = has_free ? free_idx : lru_idx;
+    wire do_alloc = train_valid & ~has_match;
+
+    // Allocation signals
+    wire [15:0] alloc_stream;
+    wire [15:0] dealloc_stream;
+    generate for (i = 0; i < 16; i = i + 1) begin
+        assign alloc_stream[i] = do_alloc & (alloc_idx == i);
+        assign dealloc_stream[i] = do_alloc & ~has_free & (lru_idx == i);
+    end endgenerate
+
+    // Prefetch output (only if matching stream has high confidence)
+    wire match_high_confidence = has_match & (confidences[match_idx] >= 4'd4);
+    assign prefetch_valid = train_valid & match_high_confidence;
+    assign prefetch_addr = next_prefetch_addrs[match_idx];
+    assign prefetch_stream_id = match_idx;
+endmodule

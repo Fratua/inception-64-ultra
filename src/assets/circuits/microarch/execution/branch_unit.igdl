@@ -1,0 +1,197 @@
+// ABOUTME: Branch execution unit per spec Section 4.4.
+// ABOUTME: Evaluates branch conditions, computes targets, detects mispredicts, ~8K gates per unit.
+
+// Branch comparator (evaluates branch conditions)
+module branch_comparator(
+    input [63:0] rs1,
+    input [63:0] rs2,
+    input [2:0] funct3,      // Branch condition encoding
+
+    output condition_met
+);
+    // funct3 encoding (RISC-V):
+    // 000 = BEQ (equal)
+    // 001 = BNE (not equal)
+    // 100 = BLT (less than, signed)
+    // 101 = BGE (greater or equal, signed)
+    // 110 = BLTU (less than, unsigned)
+    // 111 = BGEU (greater or equal, unsigned)
+
+    // Equality check
+    wire equal = (rs1 == rs2);
+
+    // Signed comparison
+    wire signed [63:0] rs1_s = rs1;
+    wire signed [63:0] rs2_s = rs2;
+    wire less_than_signed = (rs1_s < rs2_s);
+
+    // Unsigned comparison
+    wire less_than_unsigned = (rs1 < rs2);
+
+    // Condition evaluation
+    assign condition_met =
+        (funct3 == 3'b000) ? equal :                    // BEQ
+        (funct3 == 3'b001) ? ~equal :                   // BNE
+        (funct3 == 3'b100) ? less_than_signed :         // BLT
+        (funct3 == 3'b101) ? ~less_than_signed :        // BGE
+        (funct3 == 3'b110) ? less_than_unsigned :       // BLTU
+        (funct3 == 3'b111) ? ~less_than_unsigned :      // BGEU
+        1'b0;
+endmodule
+
+// Branch target calculator
+module branch_target_calc(
+    input [63:0] pc,
+    input [63:0] rs1,
+    input [63:0] offset,     // Sign-extended immediate
+    input [1:0] branch_type, // 00=conditional, 01=jal, 10=jalr, 11=return
+
+    output [63:0] target,
+    output [63:0] link_addr  // Return address for calls
+);
+    // JAL/Branch: PC + offset
+    wire [63:0] pc_relative = pc + offset;
+
+    // JALR: (rs1 + offset) & ~1 (clear LSB)
+    wire [63:0] indirect = (rs1 + offset) & ~64'b1;
+
+    // Target selection
+    assign target =
+        (branch_type == 2'b10) ? indirect :  // JALR
+        pc_relative;                          // JAL, Branch
+
+    // Link address (return address) = PC + 4
+    assign link_addr = pc + 4;
+endmodule
+
+// Branch execution unit
+module branch_unit(
+    input clk,
+    input rst,
+
+    // Operands
+    input [63:0] pc,
+    input [63:0] rs1,
+    input [63:0] rs2,
+    input [63:0] offset,
+
+    // Control
+    input [2:0] funct3,
+    input [1:0] branch_type,  // 00=cond, 01=jal, 10=jalr
+    input valid_in,
+
+    // Prediction (from frontend)
+    input prediction_taken,
+    input [63:0] prediction_target,
+
+    // Output
+    output [63:0] target,
+    output [63:0] link_addr,
+    output taken,
+    output mispredict,
+    output valid_out
+);
+    // Evaluate branch condition
+    wire condition_met;
+    branch_comparator comparator(
+        .rs1(rs1),
+        .rs2(rs2),
+        .funct3(funct3),
+        .condition_met(condition_met)
+    );
+
+    // Calculate branch target
+    wire [63:0] calc_target;
+    wire [63:0] calc_link;
+    branch_target_calc target_calc(
+        .pc(pc),
+        .rs1(rs1),
+        .offset(offset),
+        .branch_type(branch_type),
+        .target(calc_target),
+        .link_addr(calc_link)
+    );
+
+    // Determine if branch is taken
+    wire branch_taken =
+        (branch_type == 2'b01) ? 1'b1 :           // JAL always taken
+        (branch_type == 2'b10) ? 1'b1 :           // JALR always taken
+        condition_met;                             // Conditional branch
+
+    // Misprediction detection
+    wire direction_mispredict = (branch_taken != prediction_taken);
+    wire target_mispredict = branch_taken & (calc_target != prediction_target);
+
+    assign target = calc_target;
+    assign link_addr = calc_link;
+    assign taken = branch_taken;
+    assign mispredict = direction_mispredict | target_mispredict;
+    assign valid_out = valid_in;
+endmodule
+
+// Complete branch unit with ROB interface
+module branch_execution_unit(
+    input clk,
+    input rst,
+
+    // Issue interface
+    input [63:0] pc,
+    input [63:0] rs1_val,
+    input [63:0] rs2_val,
+    input [63:0] imm_val,
+    input [2:0] funct3,
+    input [1:0] branch_type,
+    input valid_in,
+    input [7:0] rob_index,
+    input [8:0] dest_phys_reg,  // For link register writes
+
+    // Prediction input
+    input pred_taken,
+    input [63:0] pred_target,
+
+    // Execution results
+    output [63:0] result,       // Link address (for JAL/JALR)
+    output [63:0] branch_target,
+    output branch_taken,
+    output branch_mispredict,
+    output [63:0] correct_target,  // For mispredict recovery
+    output valid_out,
+    output [7:0] rob_index_out,
+    output [8:0] dest_phys_reg_out
+);
+    // Branch unit core
+    wire [63:0] target;
+    wire [63:0] link;
+    wire taken;
+    wire mispredict;
+    wire bunit_valid;
+
+    branch_unit bunit(
+        .clk(clk),
+        .rst(rst),
+        .pc(pc),
+        .rs1(rs1_val),
+        .rs2(rs2_val),
+        .offset(imm_val),
+        .funct3(funct3),
+        .branch_type(branch_type),
+        .valid_in(valid_in),
+        .prediction_taken(pred_taken),
+        .prediction_target(pred_target),
+        .target(target),
+        .link_addr(link),
+        .taken(taken),
+        .mispredict(mispredict),
+        .valid_out(bunit_valid)
+    );
+
+    // Output assignments
+    assign result = link;  // Link address for rd
+    assign branch_target = target;
+    assign branch_taken = taken;
+    assign branch_mispredict = mispredict;
+    assign correct_target = taken ? target : (pc + 4);  // Next sequential if not taken
+    assign valid_out = bunit_valid;
+    assign rob_index_out = rob_index;
+    assign dest_phys_reg_out = dest_phys_reg;
+endmodule

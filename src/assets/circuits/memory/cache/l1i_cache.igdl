@@ -1,0 +1,278 @@
+// ABOUTME: L1 Instruction Cache top-level integration per spec Section 5.1.
+// ABOUTME: 64KB, 8-way, 3-cycle hit, 32B/cycle fetch bandwidth, ~280K gates total.
+
+// L1I cache pipeline stages:
+// Stage 1: Address decode, tag array lookup start
+// Stage 2: Tag comparison, data array read start
+// Stage 3: Data output, hit/miss determination
+
+module l1i_cache(
+    input clk,
+    input rst,
+
+    // Fetch interface (from fetch stage)
+    input fetch_valid,
+    input [63:0] fetch_pc,        // Virtual address (pre-translation)
+    input thread_id,
+    input [7:0] fetch_rob_idx,    // For miss restart
+
+    // I-TLB interface
+    input itlb_hit,
+    input [51:0] itlb_ppn,        // Physical page number
+    input itlb_exception,
+    input [3:0] itlb_exc_cause,
+
+    // Fetch response (to fetch stage)
+    output fetch_hit,
+    output [255:0] fetch_data,    // 32 bytes = 8 instructions
+    output fetch_valid_out,
+    output fetch_exception,
+    output [3:0] fetch_exc_cause,
+
+    // L2 request interface
+    output l2_req_valid,
+    output [63:0] l2_req_addr,
+    output [2:0] l2_req_mshr_idx,
+
+    // L2 response interface
+    input l2_resp_valid,
+    input [63:0] l2_resp_data,    // 8 bytes per cycle
+    input [2:0] l2_resp_chunk,    // Which 8-byte chunk (0-7)
+    input [2:0] l2_resp_mshr_idx,
+
+    // Stall output
+    output stall,                  // MSHR full, must stall fetch
+
+    // Invalidation interface (from FENCE.I or snoop)
+    input invalidate_en,
+    input [63:0] invalidate_addr,
+    input invalidate_all,
+
+    // Flush interface
+    input flush,
+    input flush_thread
+);
+    // Physical address composition
+    // PA = {itlb_ppn[51:0], fetch_pc[11:0]}
+    wire [63:0] phys_addr = {itlb_ppn, fetch_pc[11:0]};
+
+    // Pipeline stage 1 registers
+    wire s1_valid;
+    wire [63:0] s1_paddr;
+    wire s1_thread;
+    wire [7:0] s1_rob;
+    wire s1_tlb_hit;
+    wire s1_tlb_exc;
+    wire [3:0] s1_tlb_cause;
+
+    // Stage 1: Latch inputs
+    wire next_s1_valid = fetch_valid & itlb_hit & ~itlb_exception & ~stall;
+    dff s1_valid_ff(.d(next_s1_valid), .clk(clk), .q(s1_valid), .qn());
+
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        dff s1_paddr_ff(.d(phys_addr[bit]), .clk(clk), .q(s1_paddr[bit]), .qn());
+    end endgenerate
+
+    dff s1_thread_ff(.d(thread_id), .clk(clk), .q(s1_thread), .qn());
+
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        dff s1_rob_ff(.d(fetch_rob_idx[bit]), .clk(clk), .q(s1_rob[bit]), .qn());
+    end endgenerate
+
+    dff s1_tlb_hit_ff(.d(itlb_hit), .clk(clk), .q(s1_tlb_hit), .qn());
+    dff s1_tlb_exc_ff(.d(itlb_exception), .clk(clk), .q(s1_tlb_exc), .qn());
+
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        dff s1_tlb_cause_ff(.d(itlb_exc_cause[bit]), .clk(clk), .q(s1_tlb_cause[bit]), .qn());
+    end endgenerate
+
+    // Tag array
+    wire tag_hit;
+    wire [2:0] tag_hit_way;
+    wire [6:0] tag_set_idx;
+    wire [50:0] tag_out;
+    wire [2:0] victim_way;
+    wire victim_valid;
+
+    l1i_tag_array tags(
+        .clk(clk),
+        .rst(rst),
+        .lookup_valid(fetch_valid & itlb_hit & ~itlb_exception),
+        .lookup_addr(phys_addr),
+        .lookup_hit(tag_hit),
+        .lookup_hit_way(tag_hit_way),
+        .lookup_set_idx(tag_set_idx),
+        .lookup_tag_out(tag_out),
+        .victim_way(victim_way),
+        .victim_valid(victim_valid),
+        .fill_en(fill_write_en),
+        .fill_set_idx(fill_set),
+        .fill_way(fill_way),
+        .fill_tag(fill_tag),
+        .invalidate_en(invalidate_en & ~invalidate_all),
+        .invalidate_set_idx(invalidate_addr[12:6]),
+        .invalidate_way(3'd0),  // Simplified: invalidate first matching way
+        .flush_all(invalidate_all)
+    );
+
+    // Data array
+    wire [255:0] data_out;
+    wire data_valid;
+
+    l1i_data_array data(
+        .clk(clk),
+        .rst(rst),
+        .read_valid(s1_valid),
+        .read_set_idx(s1_paddr[12:6]),
+        .read_way(tag_hit_way),
+        .read_offset(s1_paddr[5:0]),
+        .read_data(data_out),
+        .read_data_valid(data_valid),
+        .fill_en(fill_write_en),
+        .fill_set_idx(fill_set),
+        .fill_way(fill_way),
+        .fill_data(fill_data)
+    );
+
+    // MSHR
+    wire miss_accepted;
+    wire miss_merged;
+    wire [2:0] miss_mshr_idx;
+    wire mshr_full;
+    wire [7:0] mshr_valid;
+    wire [1:0] mshr_state[7:0];
+    wire [63:0] mshr_addr[7:0];
+    wire [6:0] mshr_set[7:0];
+    wire [2:0] mshr_way[7:0];
+    wire [7:0] mshr_thread;
+    wire [7:0] mshr_rob[7:0];
+
+    // Miss detection (in stage 2)
+    wire s2_valid;
+    wire [63:0] s2_paddr;
+    wire s2_thread;
+    wire [7:0] s2_rob;
+    wire s2_hit;
+
+    dff s2_valid_ff(.d(s1_valid), .clk(clk), .q(s2_valid), .qn());
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        dff s2_paddr_ff(.d(s1_paddr[bit]), .clk(clk), .q(s2_paddr[bit]), .qn());
+    end endgenerate
+    dff s2_thread_ff(.d(s1_thread), .clk(clk), .q(s2_thread), .qn());
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        dff s2_rob_ff(.d(s1_rob[bit]), .clk(clk), .q(s2_rob[bit]), .qn());
+    end endgenerate
+    dff s2_hit_ff(.d(tag_hit), .clk(clk), .q(s2_hit), .qn());
+
+    wire is_miss = s2_valid & ~s2_hit;
+
+    l1i_mshr mshr(
+        .clk(clk),
+        .rst(rst),
+        .miss_valid(is_miss),
+        .miss_addr({s2_paddr[63:6], 6'b0}),  // Line aligned
+        .miss_set(s2_paddr[12:6]),
+        .miss_way(victim_way),
+        .miss_thread(s2_thread),
+        .miss_rob(s2_rob),
+        .miss_accepted(miss_accepted),
+        .miss_merged(miss_merged),
+        .miss_mshr_idx(miss_mshr_idx),
+        .mshr_full(mshr_full),
+        .l2_req_valid(l2_req_valid),
+        .l2_req_addr(l2_req_addr),
+        .l2_req_mshr_idx(l2_req_mshr_idx),
+        .l2_resp_valid(l2_resp_valid),
+        .l2_resp_mshr_idx(l2_resp_mshr_idx),
+        .l2_resp_start(l2_resp_chunk == 3'd0),
+        .l2_resp_complete(l2_resp_chunk == 3'd7),
+        .fill_write_complete(fill_write_complete),
+        .fill_mshr_idx(fill_complete_mshr),
+        .entry_valid(mshr_valid),
+        .entry_state(mshr_state),
+        .entry_addr(mshr_addr),
+        .entry_set(mshr_set),
+        .entry_way(mshr_way),
+        .entry_thread(mshr_thread),
+        .entry_rob(mshr_rob),
+        .flush(flush),
+        .flush_thread(flush_thread)
+    );
+
+    // Fill buffer
+    wire fill_complete;
+    wire [6:0] fill_complete_set;
+    wire [2:0] fill_complete_way;
+    wire [511:0] fill_complete_data;
+    wire critical_ready;
+    wire [63:0] critical_data;
+
+    // Determine which MSHR is being filled
+    wire [2:0] filling_mshr = l2_resp_mshr_idx;
+
+    l1i_fill_buffer fill_buf(
+        .clk(clk),
+        .rst(rst),
+        .start_fill(l2_resp_valid & (l2_resp_chunk == 3'd0)),
+        .fill_set_idx(mshr_set[filling_mshr]),
+        .fill_way(mshr_way[filling_mshr]),
+        .fill_tag(mshr_addr[filling_mshr][63:13]),
+        .critical_offset(6'd0),  // Fetch always starts at line boundary
+        .l2_data_valid(l2_resp_valid),
+        .l2_data(l2_resp_data),
+        .l2_chunk_idx(l2_resp_chunk),
+        .fill_complete(fill_complete),
+        .complete_set_idx(fill_complete_set),
+        .complete_way(fill_complete_way),
+        .complete_data(fill_complete_data),
+        .critical_ready(critical_ready),
+        .critical_data(critical_data)
+    );
+
+    // Fill write to tag and data arrays
+    wire fill_write_en = fill_complete;
+    wire [6:0] fill_set = fill_complete_set;
+    wire [2:0] fill_way = fill_complete_way;
+    wire [50:0] fill_tag = mshr_addr[fill_complete_mshr][63:13];
+    wire [511:0] fill_data = fill_complete_data;
+    wire fill_write_complete;
+    wire [2:0] fill_complete_mshr = l2_resp_mshr_idx;
+
+    // Fill write complete signal (1 cycle after fill_write_en)
+    dff fill_done_ff(.d(fill_write_en), .clk(clk), .q(fill_write_complete), .qn());
+
+    // Output generation
+    // Stage 3: Final outputs
+    wire s3_valid;
+    wire s3_hit;
+    wire [255:0] s3_data;
+
+    dff s3_valid_ff(.d(s2_valid), .clk(clk), .q(s3_valid), .qn());
+    dff s3_hit_ff(.d(s2_hit), .clk(clk), .q(s3_hit), .qn());
+    generate for (bit = 0; bit < 256; bit = bit + 1) begin
+        dff s3_data_ff(.d(data_out[bit]), .clk(clk), .q(s3_data[bit]), .qn());
+    end endgenerate
+
+    assign fetch_valid_out = s3_valid;
+    assign fetch_hit = s3_hit;
+    assign fetch_data = s3_data;
+
+    // Exception handling
+    // Pipeline TLB exception through
+    wire s2_tlb_exc, s3_tlb_exc;
+    wire [3:0] s2_tlb_cause, s3_tlb_cause;
+
+    dff s2_tlb_exc_ff(.d(s1_tlb_exc), .clk(clk), .q(s2_tlb_exc), .qn());
+    dff s3_tlb_exc_ff(.d(s2_tlb_exc), .clk(clk), .q(s3_tlb_exc), .qn());
+
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        dff s2_cause_ff(.d(s1_tlb_cause[bit]), .clk(clk), .q(s2_tlb_cause[bit]), .qn());
+        dff s3_cause_ff(.d(s2_tlb_cause[bit]), .clk(clk), .q(s3_tlb_cause[bit]), .qn());
+    end endgenerate
+
+    assign fetch_exception = s3_tlb_exc;
+    assign fetch_exc_cause = s3_tlb_cause;
+
+    // Stall when MSHR is full and we have a miss
+    assign stall = mshr_full & is_miss;
+endmodule

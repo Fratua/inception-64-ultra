@@ -1,0 +1,875 @@
+// ABOUTME: Per-thread state storage for 2-way SMT per spec Section 4.2.
+// ABOUTME: Each thread has PC, branch history, RAT pointers, RAS. ~15K gates per thread.
+
+// Thread state enumeration (3-bit encoding)
+// 000 = RUNNING, 001 = STALLED, 010 = RECOVERING, 011 = EXCEPTION, 100 = HALTED, 101 = DISABLED
+`define THREAD_RUNNING    3'b000
+`define THREAD_STALLED    3'b001
+`define THREAD_RECOVERING 3'b010
+`define THREAD_EXCEPTION  3'b011
+`define THREAD_HALTED     3'b100
+`define THREAD_DISABLED   3'b101
+
+// Per-thread Program Counter storage
+// 64-bit PC with speculative and committed copies
+module thread_pc(
+    input clk,
+    input rst,
+    input thread_id,
+
+    // Fetch updates (speculative)
+    input [63:0] fetch_pc,
+    input fetch_pc_we,
+
+    // Branch redirect (speculative)
+    input [63:0] redirect_pc,
+    input redirect_we,
+
+    // Commit updates (architectural)
+    input [63:0] commit_pc,
+    input commit_pc_we,
+
+    // Recovery: restore speculative from committed
+    input recover,
+
+    // Outputs
+    output [63:0] spec_pc,
+    output [63:0] comm_pc
+);
+    // Speculative PC (updated during fetch and redirect)
+    wire [63:0] spec_pc_next;
+    wire [63:0] spec_pc_reg;
+
+    // Priority: recover > redirect > fetch
+    assign spec_pc_next = recover ? comm_pc_reg :
+                          redirect_we ? redirect_pc :
+                          fetch_pc_we ? fetch_pc :
+                          spec_pc_reg;
+
+    // 64-bit speculative PC register
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        dff spec_pc_ff(
+            .d(spec_pc_next[bit]),
+            .clk(clk),
+            .q(spec_pc_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // Committed PC (updated at commit)
+    wire [63:0] comm_pc_next = commit_pc_we ? commit_pc : comm_pc_reg;
+    wire [63:0] comm_pc_reg;
+
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        dff comm_pc_ff(
+            .d(comm_pc_next[bit]),
+            .clk(clk),
+            .q(comm_pc_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    assign spec_pc = spec_pc_reg;
+    assign comm_pc = comm_pc_reg;
+endmodule
+
+// Per-thread branch history register (64 bits)
+// Updated on branch execution, checkpointed for recovery
+module thread_branch_history(
+    input clk,
+    input rst,
+    input thread_id,
+
+    // Branch outcome update
+    input branch_valid,
+    input branch_taken,
+
+    // Checkpoint interface
+    input checkpoint_save,
+    input [2:0] checkpoint_id,
+    input checkpoint_restore,
+    input [2:0] restore_id,
+
+    // Recovery: full reset from architectural state
+    input recover,
+    input [63:0] recover_history,
+
+    // Output
+    output [63:0] history
+);
+    wire [63:0] history_reg;
+    wire [63:0] history_next;
+
+    // Shift in new branch outcome (taken=1, not-taken=0)
+    wire [63:0] shifted = {history_reg[62:0], branch_taken};
+
+    // Select next history value
+    assign history_next = recover ? recover_history :
+                          branch_valid ? shifted :
+                          history_reg;
+
+    // 64-bit history register
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        dff hist_ff(
+            .d(history_next[bit]),
+            .clk(clk),
+            .q(history_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // Checkpoint storage (8 checkpoints × 64 bits = 512 FFs)
+    wire [63:0] checkpoints[7:0];
+    wire [7:0] checkpoint_we;
+
+    // Decode checkpoint ID for save
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign checkpoint_we[i] = checkpoint_save & (checkpoint_id == i[2:0]);
+    end endgenerate
+
+    // Checkpoint storage
+    generate for (i = 0; i < 8; i = i + 1) begin
+        generate for (bit = 0; bit < 64; bit = bit + 1) begin
+            wire d_in = checkpoint_we[i] ? history_reg[bit] : checkpoints[i][bit];
+            dff ckpt_ff(
+                .d(d_in),
+                .clk(clk),
+                .q(checkpoints[i][bit]),
+                .qn()
+            );
+        end endgenerate
+    end endgenerate
+
+    assign history = history_reg;
+endmodule
+
+// Per-thread Return Address Stack (48 entries per spec)
+// Speculative: updated on call/ret instructions
+// Checkpointed for branch misprediction recovery
+module thread_ras(
+    input clk,
+    input rst,
+    input thread_id,
+
+    // Push on call instruction
+    input push_valid,
+    input [63:0] push_addr,
+
+    // Pop on return instruction
+    input pop_valid,
+    output [63:0] pop_addr,
+
+    // Checkpoint interface
+    input checkpoint_save,
+    input [2:0] checkpoint_id,
+    input checkpoint_restore,
+    input [2:0] restore_id,
+
+    // Stack pointer output
+    output [5:0] stack_ptr,
+    output [5:0] stack_count
+);
+    // Stack storage: 48 entries × 64 bits
+    wire [63:0] stack[47:0];
+    wire [5:0] sp_reg;      // Stack pointer (0-47)
+    wire [5:0] count_reg;   // Valid entry count
+
+    // Next stack pointer
+    wire [5:0] sp_next;
+    wire [5:0] count_next;
+
+    // Push: write at SP, increment SP
+    // Pop: decrement SP, read at new SP
+    wire sp_inc = (sp_reg == 6'd47) ? 6'd0 : sp_reg + 6'd1;
+    wire sp_dec = (sp_reg == 6'd0) ? 6'd47 : sp_reg - 6'd1;
+
+    assign sp_next = push_valid ? sp_inc :
+                     pop_valid ? sp_dec :
+                     sp_reg;
+
+    // Count management (saturates at 48)
+    wire count_inc = (count_reg < 6'd48) ? count_reg + 6'd1 : count_reg;
+    wire count_dec = (count_reg > 6'd0) ? count_reg - 6'd1 : 6'd0;
+
+    assign count_next = push_valid ? count_inc :
+                        pop_valid ? count_dec :
+                        count_reg;
+
+    // Stack pointer register
+    generate for (bit = 0; bit < 6; bit = bit + 1) begin
+        dff sp_ff(
+            .d(sp_next[bit]),
+            .clk(clk),
+            .q(sp_reg[bit]),
+            .qn()
+        );
+
+        dff cnt_ff(
+            .d(count_next[bit]),
+            .clk(clk),
+            .q(count_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // Stack entry write enables (one-hot decode of SP for push)
+    wire [47:0] entry_we;
+    generate for (i = 0; i < 48; i = i + 1) begin
+        assign entry_we[i] = push_valid & (sp_reg == i[5:0]);
+    end endgenerate
+
+    // Stack storage
+    generate for (i = 0; i < 48; i = i + 1) begin
+        generate for (bit = 0; bit < 64; bit = bit + 1) begin
+            wire d_in = entry_we[i] ? push_addr[bit] : stack[i][bit];
+            dff stack_ff(
+                .d(d_in),
+                .clk(clk),
+                .q(stack[i][bit]),
+                .qn()
+            );
+        end endgenerate
+    end endgenerate
+
+    // Pop address: read at decremented SP
+    wire [5:0] read_idx = sp_dec;
+    wire [63:0] read_data;
+
+    // Mux to select read address
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire [47:0] bit_slice;
+        generate for (i = 0; i < 48; i = i + 1) begin
+            assign bit_slice[i] = stack[i][bit] & (read_idx == i[5:0]);
+        end endgenerate
+        assign read_data[bit] = |bit_slice;
+    end endgenerate
+
+    assign pop_addr = read_data;
+    assign stack_ptr = sp_reg;
+    assign stack_count = count_reg;
+
+    // Checkpoint storage for SP and count (8 checkpoints)
+    wire [5:0] ckpt_sp[7:0];
+    wire [5:0] ckpt_count[7:0];
+
+    generate for (i = 0; i < 8; i = i + 1) begin
+        wire ckpt_we = checkpoint_save & (checkpoint_id == i[2:0]);
+
+        generate for (bit = 0; bit < 6; bit = bit + 1) begin
+            wire sp_d = ckpt_we ? sp_reg[bit] : ckpt_sp[i][bit];
+            dff ckpt_sp_ff(
+                .d(sp_d),
+                .clk(clk),
+                .q(ckpt_sp[i][bit]),
+                .qn()
+            );
+
+            wire cnt_d = ckpt_we ? count_reg[bit] : ckpt_count[i][bit];
+            dff ckpt_cnt_ff(
+                .d(cnt_d),
+                .clk(clk),
+                .q(ckpt_count[i][bit]),
+                .qn()
+            );
+        end endgenerate
+    end endgenerate
+endmodule
+
+// Thread state register (running/stalled/recovering/etc)
+module thread_state_reg(
+    input clk,
+    input rst,
+    input thread_id,
+
+    // State transitions
+    input stall,
+    input [3:0] stall_reason,
+    input unstall,
+    input start_recovery,
+    input end_recovery,
+    input exception,
+    input halt,
+    input wake,
+    input enable,
+    input disable_thread,
+
+    // Current state
+    output [2:0] state,
+    output [3:0] current_stall_reason
+);
+    wire [2:0] state_reg;
+    wire [2:0] state_next;
+    wire [3:0] reason_reg;
+
+    // State transition logic
+    assign state_next =
+        disable_thread ? `THREAD_DISABLED :
+        halt ? `THREAD_HALTED :
+        exception ? `THREAD_EXCEPTION :
+        start_recovery ? `THREAD_RECOVERING :
+        (state_reg == `THREAD_RECOVERING & end_recovery) ? `THREAD_RUNNING :
+        (state_reg == `THREAD_HALTED & wake) ? `THREAD_RUNNING :
+        (state_reg == `THREAD_DISABLED & enable) ? `THREAD_RUNNING :
+        stall ? `THREAD_STALLED :
+        (state_reg == `THREAD_STALLED & unstall) ? `THREAD_RUNNING :
+        state_reg;
+
+    // State register
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        wire d_in = rst ? `THREAD_RUNNING[bit] : state_next[bit];
+        dff state_ff(
+            .d(d_in),
+            .clk(clk),
+            .q(state_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // Stall reason register
+    wire [3:0] reason_next = stall ? stall_reason : reason_reg;
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        dff reason_ff(
+            .d(reason_next[bit]),
+            .clk(clk),
+            .q(reason_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    assign state = state_reg;
+    assign current_stall_reason = reason_reg;
+endmodule
+
+// Thread resource counters (ROB, LQ, SQ usage)
+module thread_resource_counters(
+    input clk,
+    input rst,
+    input thread_id,
+
+    // ROB allocation/deallocation
+    input [3:0] rob_alloc,      // 0-8 entries allocated this cycle
+    input [3:0] rob_dealloc,    // 0-8 entries freed this cycle
+    output [7:0] rob_count,     // Current ROB usage (0-128 per thread)
+
+    // Load queue
+    input [2:0] lq_alloc,       // 0-4 entries
+    input [2:0] lq_dealloc,
+    output [6:0] lq_count,      // 0-72 (dynamic shared)
+
+    // Store queue
+    input [2:0] sq_alloc,
+    input [2:0] sq_dealloc,
+    output [5:0] sq_count,      // 0-56 (dynamic shared)
+
+    // In-flight micro-ops
+    input [3:0] uop_dispatch,
+    input [3:0] uop_retire,
+    output [7:0] inflight_count
+);
+    // ROB counter
+    wire [7:0] rob_reg;
+    wire [8:0] rob_delta = {1'b0, rob_alloc} - {1'b0, rob_dealloc};
+    wire [8:0] rob_new = {1'b0, rob_reg} + rob_delta;
+    wire [7:0] rob_next = rob_new[7:0];  // Saturate/clamp in integration
+
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        wire d_in = rst ? 1'b0 : rob_next[bit];
+        dff rob_ff(
+            .d(d_in),
+            .clk(clk),
+            .q(rob_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // LQ counter
+    wire [6:0] lq_reg;
+    wire [7:0] lq_delta = {5'b0, lq_alloc} - {5'b0, lq_dealloc};
+    wire [7:0] lq_new = {1'b0, lq_reg} + lq_delta;
+    wire [6:0] lq_next = lq_new[6:0];
+
+    generate for (bit = 0; bit < 7; bit = bit + 1) begin
+        wire d_in = rst ? 1'b0 : lq_next[bit];
+        dff lq_ff(
+            .d(d_in),
+            .clk(clk),
+            .q(lq_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // SQ counter
+    wire [5:0] sq_reg;
+    wire [6:0] sq_delta = {4'b0, sq_alloc} - {4'b0, sq_dealloc};
+    wire [6:0] sq_new = {1'b0, sq_reg} + sq_delta;
+    wire [5:0] sq_next = sq_new[5:0];
+
+    generate for (bit = 0; bit < 6; bit = bit + 1) begin
+        wire d_in = rst ? 1'b0 : sq_next[bit];
+        dff sq_ff(
+            .d(d_in),
+            .clk(clk),
+            .q(sq_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // In-flight counter
+    wire [7:0] inflight_reg;
+    wire [8:0] inflight_delta = {5'b0, uop_dispatch} - {5'b0, uop_retire};
+    wire [8:0] inflight_new = {1'b0, inflight_reg} + inflight_delta;
+    wire [7:0] inflight_next = inflight_new[7:0];
+
+    generate for (bit = 0; bit < 8; bit = bit + 1) begin
+        wire d_in = rst ? 1'b0 : inflight_next[bit];
+        dff inflight_ff(
+            .d(d_in),
+            .clk(clk),
+            .q(inflight_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    assign rob_count = rob_reg;
+    assign lq_count = lq_reg;
+    assign sq_count = sq_reg;
+    assign inflight_count = inflight_reg;
+endmodule
+
+// Complete per-thread state unit
+module thread_state_unit(
+    input clk,
+    input rst,
+    input thread_id,
+
+    // PC interface
+    input [63:0] fetch_pc,
+    input fetch_pc_we,
+    input [63:0] redirect_pc,
+    input redirect_we,
+    input [63:0] commit_pc,
+    input commit_pc_we,
+    output [63:0] spec_pc,
+    output [63:0] comm_pc,
+
+    // Branch history interface
+    input branch_valid,
+    input branch_taken,
+    input [63:0] recover_history,
+    output [63:0] branch_history,
+
+    // RAS interface
+    input ras_push_valid,
+    input [63:0] ras_push_addr,
+    input ras_pop_valid,
+    output [63:0] ras_pop_addr,
+    output [5:0] ras_ptr,
+    output [5:0] ras_count,
+
+    // State interface
+    input stall,
+    input [3:0] stall_reason,
+    input unstall,
+    input start_recovery,
+    input end_recovery,
+    input exception,
+    input halt,
+    input wake,
+    input enable,
+    input disable_thread,
+    output [2:0] thread_state,
+    output [3:0] current_stall_reason,
+
+    // Resource counters
+    input [3:0] rob_alloc,
+    input [3:0] rob_dealloc,
+    output [7:0] rob_count,
+    input [2:0] lq_alloc,
+    input [2:0] lq_dealloc,
+    output [6:0] lq_count,
+    input [2:0] sq_alloc,
+    input [2:0] sq_dealloc,
+    output [5:0] sq_count,
+    input [3:0] uop_dispatch,
+    input [3:0] uop_retire,
+    output [7:0] inflight_count,
+
+    // Checkpoint interface
+    input checkpoint_save,
+    input [2:0] checkpoint_id,
+    input checkpoint_restore,
+    input [2:0] restore_id,
+
+    // Full recovery
+    input full_recover
+);
+    // Program counter
+    thread_pc pc_unit(
+        .clk(clk),
+        .rst(rst),
+        .thread_id(thread_id),
+        .fetch_pc(fetch_pc),
+        .fetch_pc_we(fetch_pc_we),
+        .redirect_pc(redirect_pc),
+        .redirect_we(redirect_we),
+        .commit_pc(commit_pc),
+        .commit_pc_we(commit_pc_we),
+        .recover(full_recover),
+        .spec_pc(spec_pc),
+        .comm_pc(comm_pc)
+    );
+
+    // Branch history
+    thread_branch_history bh_unit(
+        .clk(clk),
+        .rst(rst),
+        .thread_id(thread_id),
+        .branch_valid(branch_valid),
+        .branch_taken(branch_taken),
+        .checkpoint_save(checkpoint_save),
+        .checkpoint_id(checkpoint_id),
+        .checkpoint_restore(checkpoint_restore),
+        .restore_id(restore_id),
+        .recover(full_recover),
+        .recover_history(recover_history),
+        .history(branch_history)
+    );
+
+    // Return address stack
+    thread_ras ras_unit(
+        .clk(clk),
+        .rst(rst),
+        .thread_id(thread_id),
+        .push_valid(ras_push_valid),
+        .push_addr(ras_push_addr),
+        .pop_valid(ras_pop_valid),
+        .pop_addr(ras_pop_addr),
+        .checkpoint_save(checkpoint_save),
+        .checkpoint_id(checkpoint_id),
+        .checkpoint_restore(checkpoint_restore),
+        .restore_id(restore_id),
+        .stack_ptr(ras_ptr),
+        .stack_count(ras_count)
+    );
+
+    // Thread state
+    thread_state_reg state_unit(
+        .clk(clk),
+        .rst(rst),
+        .thread_id(thread_id),
+        .stall(stall),
+        .stall_reason(stall_reason),
+        .unstall(unstall),
+        .start_recovery(start_recovery),
+        .end_recovery(end_recovery),
+        .exception(exception),
+        .halt(halt),
+        .wake(wake),
+        .enable(enable),
+        .disable_thread(disable_thread),
+        .state(thread_state),
+        .current_stall_reason(current_stall_reason)
+    );
+
+    // Resource counters
+    thread_resource_counters counter_unit(
+        .clk(clk),
+        .rst(rst),
+        .thread_id(thread_id),
+        .rob_alloc(rob_alloc),
+        .rob_dealloc(rob_dealloc),
+        .rob_count(rob_count),
+        .lq_alloc(lq_alloc),
+        .lq_dealloc(lq_dealloc),
+        .lq_count(lq_count),
+        .sq_alloc(sq_alloc),
+        .sq_dealloc(sq_dealloc),
+        .sq_count(sq_count),
+        .uop_dispatch(uop_dispatch),
+        .uop_retire(uop_retire),
+        .inflight_count(inflight_count)
+    );
+endmodule
+
+// Simple thread state wrapper for cpu_top integration
+// Converts high-level stall signals to state machine transitions
+module thread_state(
+    input clk,
+    input rst,
+    input thread_enable,
+
+    // High-level stall inputs
+    input dispatch_stall,
+    input icache_miss,
+    input dcache_miss,
+    input branch_mispredict,
+    input exception,
+    input halt_request,
+    input interrupt_pending,
+
+    // Outputs
+    output [2:0] state,
+    output [3:0] stall_reason,
+    output [15:0] stall_cycles
+);
+    // Stall reason encoding
+    // 0000 = not stalled
+    // 0001 = dispatch stall (resource)
+    // 0010 = icache miss
+    // 0011 = dcache miss
+    // 0100 = branch mispredict recovery
+    // 0101 = exception handling
+    // 0110 = waiting for interrupt
+    // 0111 = halted
+
+    // Compute stall signal and reason
+    wire any_stall = dispatch_stall | icache_miss | dcache_miss | branch_mispredict;
+
+    wire [3:0] computed_reason =
+        halt_request ? 4'b0111 :
+        exception ? 4'b0101 :
+        branch_mispredict ? 4'b0100 :
+        dcache_miss ? 4'b0011 :
+        icache_miss ? 4'b0010 :
+        dispatch_stall ? 4'b0001 :
+        4'b0000;
+
+    // Determine state transitions
+    wire do_stall = any_stall & ~(state_reg == `THREAD_STALLED);
+    wire do_unstall = ~any_stall & (state_reg == `THREAD_STALLED);
+    wire do_recovery = branch_mispredict & ~(state_reg == `THREAD_RECOVERING);
+    wire end_recovery = (state_reg == `THREAD_RECOVERING) & ~branch_mispredict;
+
+    wire [2:0] state_reg;
+
+    // Instantiate the actual state register
+    thread_state_reg state_machine(
+        .clk(clk),
+        .rst(rst),
+        .thread_id(1'b0),
+        .stall(do_stall),
+        .stall_reason(computed_reason),
+        .unstall(do_unstall),
+        .start_recovery(do_recovery),
+        .end_recovery(end_recovery),
+        .exception(exception),
+        .halt(halt_request),
+        .wake(interrupt_pending),
+        .enable(thread_enable),
+        .disable_thread(~thread_enable),
+        .state(state_reg),
+        .current_stall_reason(stall_reason)
+    );
+
+    assign state = state_reg;
+
+    // Stall cycle counter (16-bit)
+    wire [15:0] cycles_reg;
+    wire [15:0] cycles_next;
+
+    // Increment when stalled, reset when not stalled
+    wire is_stalled = (state_reg == `THREAD_STALLED) | (state_reg == `THREAD_RECOVERING);
+    wire [15:0] cycles_inc = (cycles_reg == 16'hFFFF) ? cycles_reg : cycles_reg + 16'd1;
+    assign cycles_next = is_stalled ? cycles_inc : 16'd0;
+
+    generate for (bit = 0; bit < 16; bit = bit + 1) begin
+        wire d_in = rst ? 1'b0 : cycles_next[bit];
+        dff cycles_ff(
+            .d(d_in),
+            .clk(clk),
+            .q(cycles_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    assign stall_cycles = cycles_reg;
+endmodule
+
+// Top-level 2-way SMT thread state (instantiates both threads)
+module smt_thread_state(
+    input clk,
+    input rst,
+    input smt_enabled,
+
+    // Thread 0 interface
+    input [63:0] t0_fetch_pc,
+    input t0_fetch_pc_we,
+    input [63:0] t0_redirect_pc,
+    input t0_redirect_we,
+    input [63:0] t0_commit_pc,
+    input t0_commit_pc_we,
+    output [63:0] t0_spec_pc,
+    output [63:0] t0_comm_pc,
+    input t0_branch_valid,
+    input t0_branch_taken,
+    output [63:0] t0_branch_history,
+    input t0_ras_push,
+    input [63:0] t0_ras_push_addr,
+    input t0_ras_pop,
+    output [63:0] t0_ras_pop_addr,
+    output [2:0] t0_state,
+    output [7:0] t0_inflight,
+    output [7:0] t0_rob_count,
+    output [6:0] t0_lq_count,
+    output [5:0] t0_sq_count,
+
+    // Thread 1 interface (same signals)
+    input [63:0] t1_fetch_pc,
+    input t1_fetch_pc_we,
+    input [63:0] t1_redirect_pc,
+    input t1_redirect_we,
+    input [63:0] t1_commit_pc,
+    input t1_commit_pc_we,
+    output [63:0] t1_spec_pc,
+    output [63:0] t1_comm_pc,
+    input t1_branch_valid,
+    input t1_branch_taken,
+    output [63:0] t1_branch_history,
+    input t1_ras_push,
+    input [63:0] t1_ras_push_addr,
+    input t1_ras_pop,
+    output [63:0] t1_ras_pop_addr,
+    output [2:0] t1_state,
+    output [7:0] t1_inflight,
+    output [7:0] t1_rob_count,
+    output [6:0] t1_lq_count,
+    output [5:0] t1_sq_count,
+
+    // Shared control
+    input [3:0] t0_rob_alloc, t0_rob_dealloc,
+    input [2:0] t0_lq_alloc, t0_lq_dealloc,
+    input [2:0] t0_sq_alloc, t0_sq_dealloc,
+    input [3:0] t0_uop_dispatch, t0_uop_retire,
+    input [3:0] t1_rob_alloc, t1_rob_dealloc,
+    input [2:0] t1_lq_alloc, t1_lq_dealloc,
+    input [2:0] t1_sq_alloc, t1_sq_dealloc,
+    input [3:0] t1_uop_dispatch, t1_uop_retire,
+
+    // State control
+    input t0_stall, t0_unstall, t0_start_recovery, t0_end_recovery,
+    input t0_exception, t0_halt, t0_wake,
+    input [3:0] t0_stall_reason,
+    input t1_stall, t1_unstall, t1_start_recovery, t1_end_recovery,
+    input t1_exception, t1_halt, t1_wake,
+    input [3:0] t1_stall_reason,
+
+    // Checkpoint
+    input t0_ckpt_save, input [2:0] t0_ckpt_id,
+    input t0_ckpt_restore, input [2:0] t0_restore_id,
+    input t1_ckpt_save, input [2:0] t1_ckpt_id,
+    input t1_ckpt_restore, input [2:0] t1_restore_id,
+    input t0_full_recover, t1_full_recover,
+    input [63:0] t0_recover_history, t1_recover_history
+);
+    wire [3:0] t0_stall_out, t1_stall_out;
+    wire [5:0] t0_ras_ptr, t0_ras_count;
+    wire [5:0] t1_ras_ptr, t1_ras_count;
+
+    // Thread 0
+    thread_state_unit thread0(
+        .clk(clk),
+        .rst(rst),
+        .thread_id(1'b0),
+        .fetch_pc(t0_fetch_pc),
+        .fetch_pc_we(t0_fetch_pc_we),
+        .redirect_pc(t0_redirect_pc),
+        .redirect_we(t0_redirect_we),
+        .commit_pc(t0_commit_pc),
+        .commit_pc_we(t0_commit_pc_we),
+        .spec_pc(t0_spec_pc),
+        .comm_pc(t0_comm_pc),
+        .branch_valid(t0_branch_valid),
+        .branch_taken(t0_branch_taken),
+        .recover_history(t0_recover_history),
+        .branch_history(t0_branch_history),
+        .ras_push_valid(t0_ras_push),
+        .ras_push_addr(t0_ras_push_addr),
+        .ras_pop_valid(t0_ras_pop),
+        .ras_pop_addr(t0_ras_pop_addr),
+        .ras_ptr(t0_ras_ptr),
+        .ras_count(t0_ras_count),
+        .stall(t0_stall),
+        .stall_reason(t0_stall_reason),
+        .unstall(t0_unstall),
+        .start_recovery(t0_start_recovery),
+        .end_recovery(t0_end_recovery),
+        .exception(t0_exception),
+        .halt(t0_halt),
+        .wake(t0_wake),
+        .enable(smt_enabled),
+        .disable_thread(1'b0),
+        .thread_state(t0_state),
+        .current_stall_reason(t0_stall_out),
+        .rob_alloc(t0_rob_alloc),
+        .rob_dealloc(t0_rob_dealloc),
+        .rob_count(t0_rob_count),
+        .lq_alloc(t0_lq_alloc),
+        .lq_dealloc(t0_lq_dealloc),
+        .lq_count(t0_lq_count),
+        .sq_alloc(t0_sq_alloc),
+        .sq_dealloc(t0_sq_dealloc),
+        .sq_count(t0_sq_count),
+        .uop_dispatch(t0_uop_dispatch),
+        .uop_retire(t0_uop_retire),
+        .inflight_count(t0_inflight),
+        .checkpoint_save(t0_ckpt_save),
+        .checkpoint_id(t0_ckpt_id),
+        .checkpoint_restore(t0_ckpt_restore),
+        .restore_id(t0_restore_id),
+        .full_recover(t0_full_recover)
+    );
+
+    // Thread 1 (disabled when SMT is off)
+    thread_state_unit thread1(
+        .clk(clk),
+        .rst(rst),
+        .thread_id(1'b1),
+        .fetch_pc(t1_fetch_pc),
+        .fetch_pc_we(t1_fetch_pc_we),
+        .redirect_pc(t1_redirect_pc),
+        .redirect_we(t1_redirect_we),
+        .commit_pc(t1_commit_pc),
+        .commit_pc_we(t1_commit_pc_we),
+        .spec_pc(t1_spec_pc),
+        .comm_pc(t1_comm_pc),
+        .branch_valid(t1_branch_valid),
+        .branch_taken(t1_branch_taken),
+        .recover_history(t1_recover_history),
+        .branch_history(t1_branch_history),
+        .ras_push_valid(t1_ras_push),
+        .ras_push_addr(t1_ras_push_addr),
+        .ras_pop_valid(t1_ras_pop),
+        .ras_pop_addr(t1_ras_pop_addr),
+        .ras_ptr(t1_ras_ptr),
+        .ras_count(t1_ras_count),
+        .stall(t1_stall),
+        .stall_reason(t1_stall_reason),
+        .unstall(t1_unstall),
+        .start_recovery(t1_start_recovery),
+        .end_recovery(t1_end_recovery),
+        .exception(t1_exception),
+        .halt(t1_halt),
+        .wake(t1_wake),
+        .enable(smt_enabled),
+        .disable_thread(~smt_enabled),
+        .thread_state(t1_state),
+        .current_stall_reason(t1_stall_out),
+        .rob_alloc(t1_rob_alloc),
+        .rob_dealloc(t1_rob_dealloc),
+        .rob_count(t1_rob_count),
+        .lq_alloc(t1_lq_alloc),
+        .lq_dealloc(t1_lq_dealloc),
+        .lq_count(t1_lq_count),
+        .sq_alloc(t1_sq_alloc),
+        .sq_dealloc(t1_sq_dealloc),
+        .sq_count(t1_sq_count),
+        .uop_dispatch(t1_uop_dispatch),
+        .uop_retire(t1_uop_retire),
+        .inflight_count(t1_inflight),
+        .checkpoint_save(t1_ckpt_save),
+        .checkpoint_id(t1_ckpt_id),
+        .checkpoint_restore(t1_ckpt_restore),
+        .restore_id(t1_restore_id),
+        .full_recover(t1_full_recover)
+    );
+endmodule

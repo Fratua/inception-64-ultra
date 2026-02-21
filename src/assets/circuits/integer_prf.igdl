@@ -1,0 +1,178 @@
+// ABOUTME: Integer Physical Register File per spec Section 3.2.2.
+// ABOUTME: 384 × 64-bit registers, 2 read ports, 1 write port, ~450K gates.
+
+// Integer Physical Register File
+// - 384 physical registers (supports out-of-order execution)
+// - 64-bit data width
+// - 2 simultaneous read ports (for rs1, rs2)
+// - 1 write port (for rd)
+// - 9-bit address for 384 registers (2^9 = 512 max)
+module integer_prf(
+    input clk,
+    input rst,
+
+    // Write port
+    input [8:0] waddr,
+    input [63:0] wdata,
+    input we,
+
+    // Read port 0 (rs1)
+    input [8:0] raddr0,
+    output [63:0] rdata0,
+    input re0,
+
+    // Read port 1 (rs2)
+    input [8:0] raddr1,
+    output [63:0] rdata1,
+    input re1
+);
+    // Write address decoder (384 outputs, only lower 384 used)
+    wire [511:0] write_sel;
+    decoder_9to512 write_decoder(
+        .sel(waddr),
+        .en(we),
+        .out(write_sel)
+    );
+
+    // Read address decoders
+    wire [511:0] read0_sel;
+    wire [511:0] read1_sel;
+    decoder_9to512 read0_decoder(
+        .sel(raddr0),
+        .en(re0),
+        .out(read0_sel)
+    );
+    decoder_9to512 read1_decoder(
+        .sel(raddr1),
+        .en(re1),
+        .out(read1_sel)
+    );
+
+    // Register array (384 registers)
+    // Each register has 2 read ports and 1 write port
+    wire [63:0] reg_out0[383:0];
+    wire [63:0] reg_out1[383:0];
+
+    generate for (i = 0; i < 384; i = i + 1) begin
+        register_64_2r1w reg_inst(
+            .d(wdata),
+            .clk(clk),
+            .we(write_sel[i]),
+            .re0(read0_sel[i]),
+            .re1(read1_sel[i]),
+            .q0(reg_out0[i]),
+            .q1(reg_out1[i])
+        );
+    end endgenerate
+
+    // Read port multiplexers (OR all selected register outputs)
+    // This works because only one read_sel bit is high at a time
+    wire [63:0] rdata0_combined;
+    wire [63:0] rdata1_combined;
+
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire [383:0] port0_bits;
+        wire [383:0] port1_bits;
+
+        generate for (r = 0; r < 384; r = r + 1) begin
+            assign port0_bits[r] = reg_out0[r][bit];
+            assign port1_bits[r] = reg_out1[r][bit];
+        end endgenerate
+
+        // OR reduction for read port 0
+        assign rdata0_combined[bit] = |port0_bits;
+
+        // OR reduction for read port 1
+        assign rdata1_combined[bit] = |port1_bits;
+    end endgenerate
+
+    assign rdata0 = rdata0_combined;
+    assign rdata1 = rdata1_combined;
+endmodule
+
+// Architectural Integer Register File (for simulation view)
+// Maps 32 architectural registers to physical registers
+// x0 is hardwired to zero
+module arch_integer_regfile(
+    input clk,
+    input rst,
+
+    // Write port
+    input [4:0] waddr,
+    input [63:0] wdata,
+    input we,
+
+    // Read port 0 (rs1)
+    input [4:0] raddr0,
+    output [63:0] rdata0,
+
+    // Read port 1 (rs2)
+    input [4:0] raddr1,
+    output [63:0] rdata1
+);
+    // Write address decoder
+    wire [31:0] write_sel;
+    decoder_5to32 write_decoder(
+        .sel(waddr),
+        .en(we),
+        .out(write_sel)
+    );
+
+    // Read address decoders
+    wire [31:0] read0_sel;
+    wire [31:0] read1_sel;
+    decoder_5to32 read0_decoder(
+        .sel(raddr0),
+        .en(1'b1),
+        .out(read0_sel)
+    );
+    decoder_5to32 read1_decoder(
+        .sel(raddr1),
+        .en(1'b1),
+        .out(read1_sel)
+    );
+
+    // x0 is hardwired to zero (writes ignored, reads return 0)
+    wire [63:0] x0_out = 64'b0;
+
+    // Registers x1-x31
+    wire [63:0] reg_out0[31:0];
+    wire [63:0] reg_out1[31:0];
+
+    // x0 special case
+    assign reg_out0[0] = 64'b0;
+    assign reg_out1[0] = 64'b0;
+
+    // x1-x31 regular registers
+    generate for (i = 1; i < 32; i = i + 1) begin
+        register_64_2r1w reg_inst(
+            .d(wdata),
+            .clk(clk),
+            .we(write_sel[i]),
+            .re0(read0_sel[i]),
+            .re1(read1_sel[i]),
+            .q0(reg_out0[i]),
+            .q1(reg_out1[i])
+        );
+    end endgenerate
+
+    // OR reduction for outputs
+    wire [63:0] rdata0_out;
+    wire [63:0] rdata1_out;
+
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire [31:0] port0_bits;
+        wire [31:0] port1_bits;
+
+        generate for (r = 0; r < 32; r = r + 1) begin
+            assign port0_bits[r] = reg_out0[r][bit];
+            assign port1_bits[r] = reg_out1[r][bit];
+        end endgenerate
+
+        assign rdata0_out[bit] = |port0_bits;
+        assign rdata1_out[bit] = |port1_bits;
+    end endgenerate
+
+    assign rdata0 = rdata0_out;
+    assign rdata1 = rdata1_out;
+endmodule

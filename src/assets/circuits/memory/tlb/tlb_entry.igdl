@@ -1,0 +1,173 @@
+// ABOUTME: Single TLB entry storage per spec Section 5.4.
+// ABOUTME: Stores VPN, PPN, ASID, permissions, page size for virtual memory translation.
+
+// TLB entry for Sv48 virtual memory
+// Supports 4KB, 2MB, 1GB page sizes
+module tlb_entry(
+    input clk,
+    input rst,
+
+    // Entry state
+    output valid,
+    output [35:0] vpn,         // Virtual Page Number (bits 47:12 for 4K pages)
+    output [43:0] ppn,         // Physical Page Number (bits 55:12)
+    output [15:0] asid,        // Address Space Identifier
+    output [1:0] page_size,    // 00=4K, 01=2M, 10=1G, 11=512G
+    output global_bit,         // Global mapping (ignore ASID)
+
+    // Permissions
+    output perm_read,
+    output perm_write,
+    output perm_exec,
+    output perm_user,
+
+    // Status bits
+    output accessed,
+    output dirty,
+
+    // LRU counter
+    output [5:0] lru,
+
+    // Write interface
+    input write_en,
+    input [35:0] write_vpn,
+    input [43:0] write_ppn,
+    input [15:0] write_asid,
+    input [1:0] write_page_size,
+    input write_global,
+    input write_read,
+    input write_write,
+    input write_exec,
+    input write_user,
+    input write_accessed,
+    input write_dirty,
+    input [5:0] write_lru,
+
+    // LRU update
+    input lru_update_en,
+    input [5:0] lru_new,
+
+    // Accessed/Dirty update
+    input set_accessed,
+    input set_dirty,
+
+    // Invalidate
+    input invalidate
+);
+    // Valid bit
+    wire valid_reg;
+    wire next_valid = invalidate ? 1'b0 : (write_en ? 1'b1 : valid_reg);
+    dff valid_ff(.d(next_valid), .clk(clk), .q(valid_reg), .qn());
+    assign valid = valid_reg;
+
+    // VPN (36 bits for Sv48)
+    wire [35:0] vpn_reg;
+    generate for (bit = 0; bit < 36; bit = bit + 1) begin
+        wire d = write_en ? write_vpn[bit] : vpn_reg[bit];
+        dff vpn_ff(.d(d), .clk(clk), .q(vpn_reg[bit]), .qn());
+    end endgenerate
+    assign vpn = vpn_reg;
+
+    // PPN (44 bits)
+    wire [43:0] ppn_reg;
+    generate for (bit = 0; bit < 44; bit = bit + 1) begin
+        wire d = write_en ? write_ppn[bit] : ppn_reg[bit];
+        dff ppn_ff(.d(d), .clk(clk), .q(ppn_reg[bit]), .qn());
+    end endgenerate
+    assign ppn = ppn_reg;
+
+    // ASID (16 bits)
+    wire [15:0] asid_reg;
+    generate for (bit = 0; bit < 16; bit = bit + 1) begin
+        wire d = write_en ? write_asid[bit] : asid_reg[bit];
+        dff asid_ff(.d(d), .clk(clk), .q(asid_reg[bit]), .qn());
+    end endgenerate
+    assign asid = asid_reg;
+
+    // Page size (2 bits)
+    wire [1:0] ps_reg;
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        wire d = write_en ? write_page_size[bit] : ps_reg[bit];
+        dff ps_ff(.d(d), .clk(clk), .q(ps_reg[bit]), .qn());
+    end endgenerate
+    assign page_size = ps_reg;
+
+    // Global bit
+    wire global_reg;
+    wire d_global = write_en ? write_global : global_reg;
+    dff global_ff(.d(d_global), .clk(clk), .q(global_reg), .qn());
+    assign global_bit = global_reg;
+
+    // Permission bits
+    wire read_reg, write_reg_p, exec_reg, user_reg;
+
+    wire d_read = write_en ? write_read : read_reg;
+    dff read_ff(.d(d_read), .clk(clk), .q(read_reg), .qn());
+    assign perm_read = read_reg;
+
+    wire d_write = write_en ? write_write : write_reg_p;
+    dff write_ff(.d(d_write), .clk(clk), .q(write_reg_p), .qn());
+    assign perm_write = write_reg_p;
+
+    wire d_exec = write_en ? write_exec : exec_reg;
+    dff exec_ff(.d(d_exec), .clk(clk), .q(exec_reg), .qn());
+    assign perm_exec = exec_reg;
+
+    wire d_user = write_en ? write_user : user_reg;
+    dff user_ff(.d(d_user), .clk(clk), .q(user_reg), .qn());
+    assign perm_user = user_reg;
+
+    // Accessed bit (set on access)
+    wire accessed_reg;
+    wire d_accessed = write_en ? write_accessed : (set_accessed ? 1'b1 : accessed_reg);
+    dff accessed_ff(.d(d_accessed), .clk(clk), .q(accessed_reg), .qn());
+    assign accessed = accessed_reg;
+
+    // Dirty bit (set on write)
+    wire dirty_reg;
+    wire d_dirty = write_en ? write_dirty : (set_dirty ? 1'b1 : dirty_reg);
+    dff dirty_ff(.d(d_dirty), .clk(clk), .q(dirty_reg), .qn());
+    assign dirty = dirty_reg;
+
+    // LRU counter (6 bits for up to 64-way)
+    wire [5:0] lru_reg;
+    generate for (bit = 0; bit < 6; bit = bit + 1) begin
+        wire d = write_en ? write_lru[bit] : (lru_update_en ? lru_new[bit] : lru_reg[bit]);
+        dff lru_ff(.d(d), .clk(clk), .q(lru_reg[bit]), .qn());
+    end endgenerate
+    assign lru = lru_reg;
+endmodule
+
+// VPN mask generator based on page size
+module vpn_mask_gen(
+    input [1:0] page_size,
+    output [35:0] vpn_mask  // Bits to compare (1 = compare, 0 = ignore)
+);
+    // For 4K pages: compare all 36 bits (VPN[35:0])
+    // For 2M pages: compare bits 35:9 (ignore VPN[8:0])
+    // For 1G pages: compare bits 35:18 (ignore VPN[17:0])
+    // For 512G: compare bits 35:27 (ignore VPN[26:0])
+    assign vpn_mask = (page_size == 2'b00) ? 36'hFFFFFFFFF :  // 4K
+                     (page_size == 2'b01) ? 36'hFFFFFE00 :   // 2M
+                     (page_size == 2'b10) ? 36'hFFFC0000 :   // 1G
+                     36'hFF8000000;                          // 512G
+endmodule
+
+// PPN composition for huge pages
+// For huge pages, lower PPN bits come from VA
+module ppn_compose(
+    input [43:0] entry_ppn,
+    input [35:0] va_vpn,
+    input [1:0] page_size,
+    output [43:0] final_ppn
+);
+    // For 4K: PPN = entry_ppn
+    // For 2M: PPN[43:9] = entry_ppn[43:9], PPN[8:0] = VA[20:12]
+    // For 1G: PPN[43:18] = entry_ppn[43:18], PPN[17:0] = VA[29:12]
+    // For 512G: PPN[43:27] = entry_ppn[43:27], PPN[26:0] = VA[38:12]
+
+    assign final_ppn = (page_size == 2'b00) ? entry_ppn :
+                      (page_size == 2'b01) ? {entry_ppn[43:9], va_vpn[8:0]} :
+                      (page_size == 2'b10) ? {entry_ppn[43:18], va_vpn[17:0]} :
+                      {entry_ppn[43:27], va_vpn[26:0]};
+endmodule

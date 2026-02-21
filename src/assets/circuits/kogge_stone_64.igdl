@@ -1,0 +1,261 @@
+// ABOUTME: 64-bit Kogge-Stone parallel prefix adder for fast carry computation.
+// ABOUTME: O(log n) carry delay (6 levels) vs O(n) for ripple carry, ~1400 gates.
+
+// Generate-Propagate cell: computes initial G and P signals
+// G = a AND b (carry is generated)
+// P = a XOR b (carry is propagated)
+module gp_cell(
+    input a,
+    input b,
+    output g,
+    output p
+);
+    assign g = a & b;
+    assign p = a ^ b;
+endmodule
+
+// Prefix cell: combines two G/P pairs
+// G_out = G_high OR (P_high AND G_low)
+// P_out = P_high AND P_low
+module prefix_cell(
+    input g_high,
+    input p_high,
+    input g_low,
+    input p_low,
+    output g_out,
+    output p_out
+);
+    wire p_and_g = p_high & g_low;
+    assign g_out = g_high | p_and_g;
+    assign p_out = p_high & p_low;
+endmodule
+
+// Black cell: prefix cell (used in Kogge-Stone)
+// Same as prefix_cell, just named for diagram clarity
+module black_cell(
+    input g_high,
+    input p_high,
+    input g_low,
+    input p_low,
+    output g_out,
+    output p_out
+);
+    wire p_and_g = p_high & g_low;
+    assign g_out = g_high | p_and_g;
+    assign p_out = p_high & p_low;
+endmodule
+
+// 64-bit Kogge-Stone Parallel Prefix Adder
+// 6 levels of prefix computation for O(log2(64)) = O(6) carry delay
+// Structure:
+//   Level 0: initial G, P computation
+//   Level 1: prefix with span 1 (i connects to i-1)
+//   Level 2: prefix with span 2 (i connects to i-2)
+//   Level 3: prefix with span 4 (i connects to i-4)
+//   Level 4: prefix with span 8 (i connects to i-8)
+//   Level 5: prefix with span 16 (i connects to i-16)
+//   Level 6: prefix with span 32 (i connects to i-32)
+//   Final: sum computation
+module kogge_stone_64(
+    input [63:0] a,
+    input [63:0] b,
+    input cin,
+    output [63:0] sum,
+    output cout
+);
+    // ==== Level 0: Initial Generate and Propagate ====
+    wire [63:0] g0, p0;
+    generate for (i = 0; i < 64; i = i + 1) begin
+        gp_cell gp_init(
+            .a(a[i]),
+            .b(b[i]),
+            .g(g0[i]),
+            .p(p0[i])
+        );
+    end endgenerate
+
+    // ==== Level 1: Span 1 (prefix i with i-1) ====
+    wire [63:0] g1, p1;
+    // Bit 0: combine with cin
+    wire p0_cin = p0[0] & cin;
+    assign g1[0] = g0[0] | p0_cin;
+    assign p1[0] = p0[0] & cin;  // Actually don't need P for bit 0
+
+    // Bits 1-63: prefix with previous
+    generate for (i = 1; i < 64; i = i + 1) begin
+        black_cell bc1(
+            .g_high(g0[i]),
+            .p_high(p0[i]),
+            .g_low(g0[i-1]),
+            .p_low(p0[i-1]),
+            .g_out(g1[i]),
+            .p_out(p1[i])
+        );
+    end endgenerate
+
+    // ==== Level 2: Span 2 (prefix i with i-2) ====
+    wire [63:0] g2, p2;
+    // Bits 0-1: pass through
+    assign g2[0] = g1[0];
+    assign p2[0] = p1[0];
+    assign g2[1] = g1[1];
+    assign p2[1] = p1[1];
+
+    // Bits 2-63: prefix with i-2
+    generate for (i = 2; i < 64; i = i + 1) begin
+        black_cell bc2(
+            .g_high(g1[i]),
+            .p_high(p1[i]),
+            .g_low(g1[i-2]),
+            .p_low(p1[i-2]),
+            .g_out(g2[i]),
+            .p_out(p2[i])
+        );
+    end endgenerate
+
+    // ==== Level 3: Span 4 (prefix i with i-4) ====
+    wire [63:0] g3, p3;
+    // Bits 0-3: pass through
+    generate for (i = 0; i < 4; i = i + 1) begin
+        assign g3[i] = g2[i];
+        assign p3[i] = p2[i];
+    end endgenerate
+
+    // Bits 4-63: prefix with i-4
+    generate for (i = 4; i < 64; i = i + 1) begin
+        black_cell bc3(
+            .g_high(g2[i]),
+            .p_high(p2[i]),
+            .g_low(g2[i-4]),
+            .p_low(p2[i-4]),
+            .g_out(g3[i]),
+            .p_out(p3[i])
+        );
+    end endgenerate
+
+    // ==== Level 4: Span 8 (prefix i with i-8) ====
+    wire [63:0] g4, p4;
+    // Bits 0-7: pass through
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign g4[i] = g3[i];
+        assign p4[i] = p3[i];
+    end endgenerate
+
+    // Bits 8-63: prefix with i-8
+    generate for (i = 8; i < 64; i = i + 1) begin
+        black_cell bc4(
+            .g_high(g3[i]),
+            .p_high(p3[i]),
+            .g_low(g3[i-8]),
+            .p_low(p3[i-8]),
+            .g_out(g4[i]),
+            .p_out(p4[i])
+        );
+    end endgenerate
+
+    // ==== Level 5: Span 16 (prefix i with i-16) ====
+    wire [63:0] g5, p5;
+    // Bits 0-15: pass through
+    generate for (i = 0; i < 16; i = i + 1) begin
+        assign g5[i] = g4[i];
+        assign p5[i] = p4[i];
+    end endgenerate
+
+    // Bits 16-63: prefix with i-16
+    generate for (i = 16; i < 64; i = i + 1) begin
+        black_cell bc5(
+            .g_high(g4[i]),
+            .p_high(p4[i]),
+            .g_low(g4[i-16]),
+            .p_low(p4[i-16]),
+            .g_out(g5[i]),
+            .p_out(p5[i])
+        );
+    end endgenerate
+
+    // ==== Level 6: Span 32 (prefix i with i-32) ====
+    wire [63:0] g6, p6;
+    // Bits 0-31: pass through
+    generate for (i = 0; i < 32; i = i + 1) begin
+        assign g6[i] = g5[i];
+        assign p6[i] = p5[i];
+    end endgenerate
+
+    // Bits 32-63: prefix with i-32
+    generate for (i = 32; i < 64; i = i + 1) begin
+        black_cell bc6(
+            .g_high(g5[i]),
+            .p_high(p5[i]),
+            .g_low(g5[i-32]),
+            .p_low(p5[i-32]),
+            .g_out(g6[i]),
+            .p_out(p6[i])
+        );
+    end endgenerate
+
+    // ==== Final: Compute carries and sums ====
+    // Carry[i] = G[i-1] after all prefix levels
+    // Sum[i] = P[i] XOR Carry[i]
+    wire [64:0] c;
+    assign c[0] = cin;
+    generate for (i = 1; i < 65; i = i + 1) begin
+        assign c[i] = g6[i-1];
+    end endgenerate
+
+    // Sum = initial P XOR carry-in
+    generate for (i = 0; i < 64; i = i + 1) begin
+        assign sum[i] = p0[i] ^ c[i];
+    end endgenerate
+
+    assign cout = c[64];
+endmodule
+
+// 64-bit subtractor using Kogge-Stone adder
+// a - b = a + (~b) + 1
+module kogge_stone_sub_64(
+    input [63:0] a,
+    input [63:0] b,
+    output [63:0] diff,
+    output borrow
+);
+    wire [63:0] b_inv = ~b;
+    wire cout;
+
+    kogge_stone_64 ks_sub(
+        .a(a),
+        .b(b_inv),
+        .cin(1'b1),     // +1 for two's complement
+        .sum(diff),
+        .cout(cout)
+    );
+
+    // Borrow is inverse of carry-out
+    assign borrow = ~cout;
+endmodule
+
+// Add-subtract unit using Kogge-Stone
+module kogge_stone_addsub_64(
+    input [63:0] a,
+    input [63:0] b,
+    input subtract,     // 0 = add, 1 = subtract
+    output [63:0] result,
+    output carry_borrow
+);
+    // XOR b with subtract to conditionally invert
+    wire [63:0] b_xor;
+    generate for (i = 0; i < 64; i = i + 1) begin
+        assign b_xor[i] = b[i] ^ subtract;
+    end endgenerate
+
+    wire cout;
+    kogge_stone_64 ks_addsub(
+        .a(a),
+        .b(b_xor),
+        .cin(subtract),  // Carry-in = 1 for subtraction
+        .sum(result),
+        .cout(cout)
+    );
+
+    // For subtraction, borrow = ~cout
+    assign carry_borrow = subtract ? ~cout : cout;
+endmodule

@@ -1,0 +1,404 @@
+// ABOUTME: DDR4-3200 Memory Controller per spec Section 5.4.
+// ABOUTME: FR-FCFS scheduling, 16 banks × 2 ranks, ~30K gates total.
+
+// Refresh controller (periodic refresh every 7.8us)
+module dram_refresh_controller(
+    input clk,
+    input rst,
+
+    // Refresh timing (at 1.6GHz = 12480 cycles per 7.8us refresh)
+    output refresh_needed,
+    output [4:0] refresh_bank,  // Bank to refresh
+
+    input refresh_ack
+);
+    // Refresh interval counter
+    wire [13:0] interval_counter;
+    wire [13:0] next_interval = refresh_ack ? 14'd0 :
+                               (interval_counter < 14'd12480) ? (interval_counter + 14'd1) :
+                               interval_counter;
+
+    generate for (bit = 0; bit < 14; bit = bit + 1) begin
+        dff ic_ff(.d(next_interval[bit]), .clk(clk), .q(interval_counter[bit]), .qn());
+    end endgenerate
+
+    assign refresh_needed = (interval_counter >= 14'd12480);
+
+    // Round-robin bank selection for refresh
+    wire [4:0] bank_counter;
+    wire [4:0] next_bank = refresh_ack ? (bank_counter + 5'd1) : bank_counter;
+    generate for (bit = 0; bit < 5; bit = bit + 1) begin
+        dff bc_ff(.d(next_bank[bit]), .clk(clk), .q(bank_counter[bit]), .qn());
+    end endgenerate
+
+    assign refresh_bank = bank_counter;
+endmodule
+
+// Read/Write data path with burst handling
+module dram_data_path(
+    input clk,
+    input rst,
+
+    // Command input
+    input cmd_valid,
+    input [2:0] cmd_type,     // 011=RD, 100=WR
+    input [5:0] cmd_mshr,
+    input [511:0] cmd_write_data,
+
+    // Data bus timing (tCAS = 14 cycles for read)
+    output read_valid,
+    output [511:0] read_data,
+    output [5:0] read_mshr,
+
+    // Write acknowledge
+    output write_complete,
+    output [5:0] write_mshr
+);
+    // Read pipeline (14 cycle latency)
+    wire [13:0] read_valid_shift;
+    wire [5:0] read_mshr_shift[13:0];
+    wire [511:0] read_data_buf;
+
+    wire is_read = cmd_valid & (cmd_type == 3'b011);
+    wire is_write = cmd_valid & (cmd_type == 3'b100);
+
+    // Shift register for read valid
+    generate for (i = 0; i < 14; i = i + 1) begin
+        wire prev_valid = (i == 0) ? is_read : read_valid_shift[i-1];
+        dff rv_ff(.d(prev_valid), .clk(clk), .q(read_valid_shift[i]), .qn());
+
+        wire [5:0] prev_mshr;
+        generate for (bit = 0; bit < 6; bit = bit + 1) begin
+            wire pm = (i == 0) ? cmd_mshr[bit] : read_mshr_shift[i-1][bit];
+            dff rm_ff(.d(pm), .clk(clk), .q(read_mshr_shift[i][bit]), .qn());
+        end endgenerate
+    end endgenerate
+
+    assign read_valid = read_valid_shift[13];
+    assign read_mshr = read_mshr_shift[13];
+
+    // Simulated read data (in real implementation, this comes from DRAM PHY)
+    // For simulation, we just pass through zeros or a pattern
+    assign read_data = 512'h0;  // Placeholder - actual data from DRAM interface
+
+    // Write pipeline (immediate completion for scheduling, actual write takes tWR)
+    wire write_valid_shift;
+    wire [5:0] write_mshr_buf;
+
+    dff wv_ff(.d(is_write), .clk(clk), .q(write_valid_shift), .qn());
+    generate for (bit = 0; bit < 6; bit = bit + 1) begin
+        dff wm_ff(.d(cmd_mshr[bit]), .clk(clk), .q(write_mshr_buf[bit]), .qn());
+    end endgenerate
+
+    assign write_complete = write_valid_shift;
+    assign write_mshr = write_mshr_buf;
+endmodule
+
+// Request queue (16 entries)
+module dram_request_queue(
+    input clk,
+    input rst,
+
+    // Enqueue interface
+    input enq_valid,
+    input [63:0] enq_addr,
+    input [511:0] enq_data,
+    input enq_is_write,
+    input [5:0] enq_mshr,
+    output enq_ready,
+    output queue_full,
+
+    // Dequeue interface
+    input deq_valid,
+    input [3:0] deq_idx,
+
+    // Request array outputs (for scheduler)
+    output [15:0] req_valid,
+    output [63:0] req_addr[15:0],
+    output [511:0] req_data[15:0],
+    output [15:0] req_is_write,
+    output [5:0] req_mshr[15:0],
+    output [9:0] req_age[15:0],
+    output [4:0] req_bank[15:0],
+    output [16:0] req_row[15:0]
+);
+    wire [15:0] valid_bits;
+    wire [63:0] addrs[15:0];
+    wire [511:0] datas[15:0];
+    wire [15:0] is_writes;
+    wire [5:0] mshrs[15:0];
+    wire [9:0] ages[15:0];
+    wire [4:0] banks[15:0];
+    wire [16:0] rows[15:0];
+
+    // Find free entry
+    wire has_free = ~(&valid_bits);
+    wire [3:0] free_idx = ~valid_bits[0] ? 4'd0 : ~valid_bits[1] ? 4'd1 :
+                         ~valid_bits[2] ? 4'd2 : ~valid_bits[3] ? 4'd3 :
+                         ~valid_bits[4] ? 4'd4 : ~valid_bits[5] ? 4'd5 :
+                         ~valid_bits[6] ? 4'd6 : ~valid_bits[7] ? 4'd7 :
+                         ~valid_bits[8] ? 4'd8 : ~valid_bits[9] ? 4'd9 :
+                         ~valid_bits[10] ? 4'd10 : ~valid_bits[11] ? 4'd11 :
+                         ~valid_bits[12] ? 4'd12 : ~valid_bits[13] ? 4'd13 :
+                         ~valid_bits[14] ? 4'd14 : 4'd15;
+
+    wire do_enq = enq_valid & has_free;
+
+    generate for (i = 0; i < 16; i = i + 1) begin
+        wire entry_alloc = do_enq & (free_idx == i);
+        wire entry_dealloc = deq_valid & (deq_idx == i);
+
+        dram_request_entry entry(
+            .clk(clk),
+            .rst(rst),
+            .valid(valid_bits[i]),
+            .addr(addrs[i]),
+            .data(datas[i]),
+            .is_write(is_writes[i]),
+            .mshr_idx(mshrs[i]),
+            .age(ages[i]),
+            .bank(banks[i]),
+            .row(rows[i]),
+            .col(),
+            .allocate(entry_alloc),
+            .alloc_addr(enq_addr),
+            .alloc_data(enq_data),
+            .alloc_is_write(enq_is_write),
+            .alloc_mshr(enq_mshr),
+            .deallocate(entry_dealloc)
+        );
+
+        assign req_valid[i] = valid_bits[i];
+        assign req_addr[i] = addrs[i];
+        assign req_data[i] = datas[i];
+        assign req_is_write[i] = is_writes[i];
+        assign req_mshr[i] = mshrs[i];
+        assign req_age[i] = ages[i];
+        assign req_bank[i] = banks[i];
+        assign req_row[i] = rows[i];
+    end endgenerate
+
+    assign enq_ready = has_free;
+    assign queue_full = ~has_free;
+endmodule
+
+// Complete Memory Controller
+module memory_controller(
+    input clk,
+    input rst,
+
+    // L3 cache interface
+    input l3_req_valid,
+    input [63:0] l3_req_addr,
+    input l3_req_is_write,
+    input [511:0] l3_req_data,
+    input [5:0] l3_req_mshr_idx,
+    output l3_req_grant,
+
+    // L3 response interface
+    output l3_resp_valid,
+    output [511:0] l3_resp_data,
+    output [5:0] l3_resp_mshr_idx,
+    output l3_resp_start,
+    output l3_resp_complete,
+
+    // DRAM PHY interface (directly to DRAM or PHY wrapper)
+    output dram_cmd_valid,
+    output [2:0] dram_cmd_type,   // 000=NOP, 001=ACT, 010=PRE, 011=RD, 100=WR, 101=REF
+    output [4:0] dram_cmd_bank,
+    output [16:0] dram_cmd_row,
+    output [9:0] dram_cmd_col,
+    output [511:0] dram_write_data,
+
+    // Status
+    output busy,
+    output queue_full
+);
+    // Request queue
+    wire [15:0] req_valid;
+    wire [63:0] req_addr[15:0];
+    wire [511:0] req_data[15:0];
+    wire [15:0] req_is_write;
+    wire [5:0] req_mshr[15:0];
+    wire [9:0] req_age[15:0];
+    wire [4:0] req_bank[15:0];
+    wire [16:0] req_row[15:0];
+
+    wire internal_queue_full;
+
+    dram_request_queue req_queue(
+        .clk(clk),
+        .rst(rst),
+        .enq_valid(l3_req_valid),
+        .enq_addr(l3_req_addr),
+        .enq_data(l3_req_data),
+        .enq_is_write(l3_req_is_write),
+        .enq_mshr(l3_req_mshr_idx),
+        .enq_ready(l3_req_grant),
+        .queue_full(internal_queue_full),
+        .deq_valid(deq_valid),
+        .deq_idx(deq_idx),
+        .req_valid(req_valid),
+        .req_addr(req_addr),
+        .req_data(req_data),
+        .req_is_write(req_is_write),
+        .req_mshr(req_mshr),
+        .req_age(req_age),
+        .req_bank(req_bank),
+        .req_row(req_row)
+    );
+
+    // Bank state tracking
+    wire [31:0] bank_idle;
+    wire [31:0] bank_active;
+    wire [31:0] bank_row_valid;
+    wire [16:0] bank_open_row[31:0];
+
+    wire cmd_issued;
+    wire [2:0] issued_cmd_type;
+    wire [4:0] issued_cmd_bank;
+    wire [16:0] issued_cmd_row;
+
+    dram_bank_array banks(
+        .clk(clk),
+        .rst(rst),
+        .query_bank(5'd0),
+        .query_state(),
+        .query_open_row(),
+        .query_row_valid(),
+        .query_act_counter(),
+        .query_pre_counter(),
+        .cmd_valid(cmd_issued),
+        .cmd_bank(issued_cmd_bank),
+        .cmd_type(issued_cmd_type),
+        .cmd_row(issued_cmd_row),
+        .bank_idle(bank_idle),
+        .bank_active(bank_active),
+        .bank_row_valid(bank_row_valid)
+    );
+
+    // Extract open rows for scheduler
+    generate for (b = 0; b < 32; b = b + 1) begin
+        // Simplified: use bank state directly
+        assign bank_open_row[b] = 17'd0;  // Would need full extraction
+    end endgenerate
+
+    // Global timing
+    wire faw_violation;
+    wire [9:0] cycles_since_write;
+
+    dram_global_timing global_timing(
+        .clk(clk),
+        .rst(rst),
+        .cmd_valid(cmd_issued),
+        .cmd_type(issued_cmd_type),
+        .cmd_bank(issued_cmd_bank),
+        .faw_violation(faw_violation),
+        .cycles_since_act(),
+        .cycles_since_read(),
+        .cycles_since_write(cycles_since_write)
+    );
+
+    // Refresh controller
+    wire refresh_needed;
+    wire [4:0] refresh_bank;
+    wire refresh_ack;
+
+    dram_refresh_controller refresh_ctrl(
+        .clk(clk),
+        .rst(rst),
+        .refresh_needed(refresh_needed),
+        .refresh_bank(refresh_bank),
+        .refresh_ack(refresh_ack)
+    );
+
+    // FR-FCFS scheduler
+    wire sched_valid;
+    wire [3:0] sched_idx;
+    wire [2:0] sched_cmd;
+    wire [4:0] sched_bank;
+    wire [16:0] sched_row;
+    wire [9:0] sched_col;
+    wire sched_is_write;
+    wire [5:0] sched_mshr;
+
+    dram_frfcfs_scheduler scheduler(
+        .clk(clk),
+        .rst(rst),
+        .req_valid(req_valid),
+        .req_addr(req_addr),
+        .req_data(req_data),
+        .req_is_write(req_is_write),
+        .req_mshr(req_mshr),
+        .req_age(req_age),
+        .req_bank(req_bank),
+        .req_row(req_row),
+        .bank_idle(bank_idle),
+        .bank_active(bank_active),
+        .bank_row_valid(bank_row_valid),
+        .bank_open_row(bank_open_row),
+        .faw_violation(faw_violation),
+        .cycles_since_write(cycles_since_write),
+        .sel_valid(sched_valid),
+        .sel_idx(sched_idx),
+        .sel_cmd(sched_cmd),
+        .sel_bank(sched_bank),
+        .sel_row(sched_row),
+        .sel_col(sched_col),
+        .sel_is_write(sched_is_write),
+        .sel_mshr(sched_mshr)
+    );
+
+    // Command mux (priority: refresh > scheduler)
+    wire do_refresh = refresh_needed & bank_idle[refresh_bank];
+    assign cmd_issued = do_refresh | sched_valid;
+    assign issued_cmd_type = do_refresh ? 3'b101 : sched_cmd;
+    assign issued_cmd_bank = do_refresh ? refresh_bank : sched_bank;
+    assign issued_cmd_row = sched_row;
+
+    assign refresh_ack = do_refresh;
+
+    // Dequeue on read/write command
+    wire deq_valid = sched_valid & ((sched_cmd == 3'b011) | (sched_cmd == 3'b100));
+    wire [3:0] deq_idx = sched_idx;
+
+    // Data path
+    wire read_complete;
+    wire [511:0] read_data;
+    wire [5:0] read_mshr;
+    wire write_complete;
+    wire [5:0] write_mshr;
+
+    dram_data_path data_path(
+        .clk(clk),
+        .rst(rst),
+        .cmd_valid(deq_valid),
+        .cmd_type(sched_cmd),
+        .cmd_mshr(sched_mshr),
+        .cmd_write_data(req_data[sched_idx]),
+        .read_valid(read_complete),
+        .read_data(read_data),
+        .read_mshr(read_mshr),
+        .write_complete(write_complete),
+        .write_mshr(write_mshr)
+    );
+
+    // DRAM command outputs
+    assign dram_cmd_valid = cmd_issued;
+    assign dram_cmd_type = issued_cmd_type;
+    assign dram_cmd_bank = issued_cmd_bank;
+    assign dram_cmd_row = issued_cmd_row;
+    assign dram_cmd_col = sched_col;
+    assign dram_write_data = req_data[sched_idx];
+
+    // L3 response
+    assign l3_resp_valid = read_complete | write_complete;
+    assign l3_resp_data = read_data;
+    assign l3_resp_mshr_idx = read_complete ? read_mshr : write_mshr;
+    assign l3_resp_start = read_complete | write_complete;
+    assign l3_resp_complete = read_complete | write_complete;
+
+    // Status
+    assign busy = |req_valid;
+    assign queue_full = internal_queue_full;
+endmodule

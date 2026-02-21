@@ -1,0 +1,49 @@
+// ABOUTME: 64-bit ripple carry adder definition in IGDL.
+// ABOUTME: Produces 320 gates (64 full adders × 5 gates each).
+
+// Full adder: produces sum and carry-out from two bits and carry-in
+// Gate count: 5 gates (2 XOR, 2 AND, 1 OR)
+module full_adder(input a, b, cin, output sum, cout);
+    // Propagate: XOR of inputs
+    wire p = a ^ b;
+
+    // Generate: AND of inputs
+    wire g = a & b;
+
+    // Sum: XOR of propagate and carry-in
+    wire sum = p ^ cin;
+
+    // Carry-out: generate OR (propagate AND carry-in)
+    wire p_cin = p & cin;
+    wire cout = g | p_cin;
+endmodule
+
+// 64-bit ripple carry adder
+// Cascades 64 full adders with carry chain
+module ripple_adder_64(
+    input [63:0] a,
+    input [63:0] b,
+    input cin,
+    output [63:0] sum,
+    output cout
+);
+    // Internal carry chain (65 bits: c[0] to c[64])
+    wire [64:0] c;
+
+    // Connect input carry
+    assign c[0] = cin;
+
+    // Generate 64 full adder instances
+    generate for (i = 0; i < 64; i = i + 1) begin
+        full_adder fa(
+            .a(a[i]),
+            .b(b[i]),
+            .cin(c[i]),
+            .sum(sum[i]),
+            .cout(c[i + 1])
+        );
+    end endgenerate
+
+    // Connect output carry
+    assign cout = c[64];
+endmodule

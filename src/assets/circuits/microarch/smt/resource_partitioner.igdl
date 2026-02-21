@@ -1,0 +1,566 @@
+// ABOUTME: Dynamic resource partitioning for 2-way SMT per spec Section 4.2.1.
+// ABOUTME: Manages ROB (static), LQ/SQ (dynamic), IQ/PRF (competitive). ~15K gates.
+
+// Partition mode encoding
+`define PART_STATIC      2'b00   // Fixed allocation per thread
+`define PART_DYNAMIC     2'b01   // Flexible with minimum guarantees
+`define PART_COMPETITIVE 2'b10   // Fully shared, first-come-first-served
+
+// Resource limits per spec Section 4.2.1:
+// ROB: 256 total, static 128/128
+// LQ: 72 total, dynamic min 24/thread
+// SQ: 56 total, dynamic min 16/thread
+// IQ: 80 total, competitive
+// INT PRF: 384 total, competitive
+// FP PRF: 256 total, competitive
+// VEC PRF: 128 total, competitive
+
+// Static partition checker for ROB
+// Each thread gets exactly half (128 entries)
+module rob_partition_checker(
+    input [7:0] t0_count,      // Thread 0 ROB usage
+    input [7:0] t1_count,      // Thread 1 ROB usage
+    input [3:0] t0_request,    // Thread 0 allocation request
+    input [3:0] t1_request,    // Thread 1 allocation request
+
+    output t0_can_alloc,       // Thread 0 can allocate
+    output t1_can_alloc,       // Thread 1 can allocate
+    output [7:0] t0_available, // Entries available for T0
+    output [7:0] t1_available  // Entries available for T1
+);
+    // Static limit: 128 per thread
+    parameter [7:0] THREAD_LIMIT = 8'd128;
+
+    // Calculate remaining capacity
+    wire [7:0] t0_remaining = THREAD_LIMIT - t0_count;
+    wire [7:0] t1_remaining = THREAD_LIMIT - t1_count;
+
+    // Check if request fits within limit
+    wire [8:0] t0_after = {1'b0, t0_count} + {5'b0, t0_request};
+    wire [8:0] t1_after = {1'b0, t1_count} + {5'b0, t1_request};
+
+    assign t0_can_alloc = (t0_after <= {1'b0, THREAD_LIMIT});
+    assign t1_can_alloc = (t1_after <= {1'b0, THREAD_LIMIT});
+
+    assign t0_available = t0_remaining;
+    assign t1_available = t1_remaining;
+endmodule
+
+// Dynamic partition checker for Load Queue
+// Total 72, minimum 24 per thread, flexible allocation
+module lq_partition_checker(
+    input [6:0] t0_count,      // Thread 0 LQ usage (0-72)
+    input [6:0] t1_count,      // Thread 1 LQ usage
+    input [2:0] t0_request,    // Thread 0 allocation request
+    input [2:0] t1_request,    // Thread 1 allocation request
+    input smt_enabled,
+
+    output t0_can_alloc,
+    output t1_can_alloc,
+    output [6:0] t0_available,
+    output [6:0] t1_available,
+    output t0_at_min,          // T0 at or below minimum
+    output t1_at_min           // T1 at or below minimum
+);
+    // Dynamic limits
+    parameter [6:0] TOTAL = 7'd72;
+    parameter [6:0] MIN_PER_THREAD = 7'd24;
+
+    // Total used
+    wire [7:0] total_used = {1'b0, t0_count} + {1'b0, t1_count};
+    wire [7:0] total_free = {1'b0, TOTAL} - total_used;
+
+    // Check minimum thresholds
+    assign t0_at_min = (t0_count <= MIN_PER_THREAD);
+    assign t1_at_min = (t1_count <= MIN_PER_THREAD);
+
+    // When SMT disabled, T0 gets all resources
+    wire [6:0] t0_limit = smt_enabled ? (TOTAL - MIN_PER_THREAD) : TOTAL;
+    wire [6:0] t1_limit = smt_enabled ? (TOTAL - MIN_PER_THREAD) : 7'd0;
+
+    // Available for each thread:
+    // If other thread below min, I can use up to (TOTAL - MIN)
+    // Otherwise, I can use up to (TOTAL - other_count)
+    wire [6:0] t0_max_allowed = t1_at_min ? (TOTAL - MIN_PER_THREAD) : (TOTAL - t1_count);
+    wire [6:0] t1_max_allowed = t0_at_min ? (TOTAL - MIN_PER_THREAD) : (TOTAL - t0_count);
+
+    // Can allocate if: request fits within max and global pool has room
+    wire [7:0] t0_after = {1'b0, t0_count} + {5'b0, t0_request};
+    wire [7:0] t1_after = {1'b0, t1_count} + {5'b0, t1_request};
+    wire [7:0] new_total = total_used + {5'b0, t0_request} + {5'b0, t1_request};
+
+    assign t0_can_alloc = smt_enabled ?
+        ((t0_after <= {1'b0, t0_max_allowed}) & (new_total <= {1'b0, TOTAL})) :
+        (t0_after <= {1'b0, TOTAL});
+
+    assign t1_can_alloc = smt_enabled ?
+        ((t1_after <= {1'b0, t1_max_allowed}) & (new_total <= {1'b0, TOTAL})) :
+        1'b0;
+
+    // Available entries
+    wire [6:0] t0_avail_calc = (t0_max_allowed > t0_count) ? (t0_max_allowed - t0_count) : 7'd0;
+    wire [6:0] t1_avail_calc = (t1_max_allowed > t1_count) ? (t1_max_allowed - t1_count) : 7'd0;
+
+    // Also limited by global free count
+    assign t0_available = (t0_avail_calc < total_free[6:0]) ? t0_avail_calc : total_free[6:0];
+    assign t1_available = smt_enabled ?
+        ((t1_avail_calc < total_free[6:0]) ? t1_avail_calc : total_free[6:0]) : 7'd0;
+endmodule
+
+// Dynamic partition checker for Store Queue
+// Total 56, minimum 16 per thread
+module sq_partition_checker(
+    input [5:0] t0_count,
+    input [5:0] t1_count,
+    input [2:0] t0_request,
+    input [2:0] t1_request,
+    input smt_enabled,
+
+    output t0_can_alloc,
+    output t1_can_alloc,
+    output [5:0] t0_available,
+    output [5:0] t1_available,
+    output t0_at_min,
+    output t1_at_min
+);
+    parameter [5:0] TOTAL = 6'd56;
+    parameter [5:0] MIN_PER_THREAD = 6'd16;
+
+    wire [6:0] total_used = {1'b0, t0_count} + {1'b0, t1_count};
+    wire [6:0] total_free = {1'b0, TOTAL} - total_used;
+
+    assign t0_at_min = (t0_count <= MIN_PER_THREAD);
+    assign t1_at_min = (t1_count <= MIN_PER_THREAD);
+
+    wire [5:0] t0_max_allowed = t1_at_min ? (TOTAL - MIN_PER_THREAD) : (TOTAL - t1_count);
+    wire [5:0] t1_max_allowed = t0_at_min ? (TOTAL - MIN_PER_THREAD) : (TOTAL - t0_count);
+
+    wire [6:0] t0_after = {1'b0, t0_count} + {4'b0, t0_request};
+    wire [6:0] t1_after = {1'b0, t1_count} + {4'b0, t1_request};
+    wire [6:0] new_total = total_used + {4'b0, t0_request} + {4'b0, t1_request};
+
+    assign t0_can_alloc = smt_enabled ?
+        ((t0_after <= {1'b0, t0_max_allowed}) & (new_total <= {1'b0, TOTAL})) :
+        (t0_after <= {1'b0, TOTAL});
+
+    assign t1_can_alloc = smt_enabled ?
+        ((t1_after <= {1'b0, t1_max_allowed}) & (new_total <= {1'b0, TOTAL})) :
+        1'b0;
+
+    wire [5:0] t0_avail_calc = (t0_max_allowed > t0_count) ? (t0_max_allowed - t0_count) : 6'd0;
+    wire [5:0] t1_avail_calc = (t1_max_allowed > t1_count) ? (t1_max_allowed - t1_count) : 6'd0;
+
+    assign t0_available = (t0_avail_calc < total_free[5:0]) ? t0_avail_calc : total_free[5:0];
+    assign t1_available = smt_enabled ?
+        ((t1_avail_calc < total_free[5:0]) ? t1_avail_calc : total_free[5:0]) : 6'd0;
+endmodule
+
+// Competitive partition checker for Issue Queue
+// Total 80, no minimum guarantee, first-come-first-served
+module iq_partition_checker(
+    input [6:0] t0_count,
+    input [6:0] t1_count,
+    input [3:0] t0_request,
+    input [3:0] t1_request,
+    input smt_enabled,
+
+    output t0_can_alloc,
+    output t1_can_alloc,
+    output [6:0] t0_available,
+    output [6:0] t1_available,
+    output [6:0] total_free
+);
+    parameter [6:0] TOTAL = 7'd80;
+
+    wire [7:0] total_used = {1'b0, t0_count} + {1'b0, t1_count};
+    wire [7:0] free = {1'b0, TOTAL} - total_used;
+
+    // Both threads compete for free entries
+    wire [7:0] t0_after = {1'b0, t0_count} + {4'b0, t0_request};
+    wire [7:0] t1_after = {1'b0, t1_count} + {4'b0, t1_request};
+    wire [7:0] new_total = total_used + {4'b0, t0_request} + {4'b0, t1_request};
+
+    // Can allocate if global pool has room
+    assign t0_can_alloc = (new_total <= {1'b0, TOTAL});
+    assign t1_can_alloc = smt_enabled & (new_total <= {1'b0, TOTAL});
+
+    assign total_free = free[6:0];
+    assign t0_available = free[6:0];
+    assign t1_available = smt_enabled ? free[6:0] : 7'd0;
+endmodule
+
+// Competitive partition checker for Physical Register File
+// 384 integer, 256 FP, 128 vector - all competitive
+module prf_partition_checker(
+    input [8:0] t0_int_count,    // 0-384
+    input [8:0] t1_int_count,
+    input [7:0] t0_fp_count,     // 0-256
+    input [7:0] t1_fp_count,
+    input [6:0] t0_vec_count,    // 0-128
+    input [6:0] t1_vec_count,
+    input [3:0] t0_int_request,
+    input [3:0] t1_int_request,
+    input [2:0] t0_fp_request,
+    input [2:0] t1_fp_request,
+    input [1:0] t0_vec_request,
+    input [1:0] t1_vec_request,
+    input smt_enabled,
+
+    output t0_int_can_alloc,
+    output t1_int_can_alloc,
+    output t0_fp_can_alloc,
+    output t1_fp_can_alloc,
+    output t0_vec_can_alloc,
+    output t1_vec_can_alloc,
+
+    output [8:0] int_free,
+    output [7:0] fp_free,
+    output [6:0] vec_free
+);
+    parameter [8:0] INT_TOTAL = 9'd384;
+    parameter [7:0] FP_TOTAL = 8'd256;
+    parameter [6:0] VEC_TOTAL = 7'd128;
+
+    // Reserve 32 INT (architectural), 32 FP, 32 VEC as minimum free
+    // These are the architectural registers that can't be renamed away
+    parameter [8:0] INT_RESERVED = 9'd32;
+    parameter [7:0] FP_RESERVED = 8'd32;
+    parameter [6:0] VEC_RESERVED = 7'd32;
+
+    // Integer PRF
+    wire [9:0] int_total_used = {1'b0, t0_int_count} + {1'b0, t1_int_count};
+    wire [9:0] int_free_calc = {1'b0, INT_TOTAL} - int_total_used;
+    wire [9:0] int_new_total = int_total_used + {6'b0, t0_int_request} + {6'b0, t1_int_request};
+
+    // Must keep at least 32 registers free (for architectural state)
+    wire int_has_room = (int_new_total <= ({1'b0, INT_TOTAL} - {1'b0, INT_RESERVED}));
+    assign t0_int_can_alloc = int_has_room;
+    assign t1_int_can_alloc = smt_enabled & int_has_room;
+    assign int_free = (int_free_calc > {1'b0, INT_RESERVED}) ?
+                      (int_free_calc[8:0] - INT_RESERVED) : 9'd0;
+
+    // FP PRF
+    wire [8:0] fp_total_used = {1'b0, t0_fp_count} + {1'b0, t1_fp_count};
+    wire [8:0] fp_free_calc = {1'b0, FP_TOTAL} - fp_total_used;
+    wire [8:0] fp_new_total = fp_total_used + {6'b0, t0_fp_request} + {6'b0, t1_fp_request};
+
+    wire fp_has_room = (fp_new_total <= ({1'b0, FP_TOTAL} - {1'b0, FP_RESERVED}));
+    assign t0_fp_can_alloc = fp_has_room;
+    assign t1_fp_can_alloc = smt_enabled & fp_has_room;
+    assign fp_free = (fp_free_calc > {1'b0, FP_RESERVED}) ?
+                     (fp_free_calc[7:0] - FP_RESERVED) : 8'd0;
+
+    // Vector PRF
+    wire [7:0] vec_total_used = {1'b0, t0_vec_count} + {1'b0, t1_vec_count};
+    wire [7:0] vec_free_calc = {1'b0, VEC_TOTAL} - vec_total_used;
+    wire [7:0] vec_new_total = vec_total_used + {6'b0, t0_vec_request} + {6'b0, t1_vec_request};
+
+    wire vec_has_room = (vec_new_total <= ({1'b0, VEC_TOTAL} - {1'b0, VEC_RESERVED}));
+    assign t0_vec_can_alloc = vec_has_room;
+    assign t1_vec_can_alloc = smt_enabled & vec_has_room;
+    assign vec_free = (vec_free_calc > {1'b0, VEC_RESERVED}) ?
+                      (vec_free_calc[6:0] - VEC_RESERVED) : 7'd0;
+endmodule
+
+// Resource usage tracker with allocation/deallocation
+module resource_usage_tracker(
+    input clk,
+    input rst,
+    input thread_id,
+
+    // Allocation (can allocate up to 8 per cycle)
+    input [3:0] alloc_count,
+    input alloc_valid,
+
+    // Deallocation (can free up to 8 per cycle)
+    input [3:0] dealloc_count,
+    input dealloc_valid,
+
+    // Current count
+    output [8:0] count,
+
+    // Overflow/underflow
+    output overflow,
+    output underflow
+);
+    parameter [8:0] MAX_COUNT = 9'd384;
+
+    wire [8:0] count_reg;
+    wire [9:0] new_count;
+
+    // Calculate new count
+    wire [9:0] alloc_delta = alloc_valid ? {6'b0, alloc_count} : 10'd0;
+    wire [9:0] dealloc_delta = dealloc_valid ? {6'b0, dealloc_count} : 10'd0;
+
+    assign new_count = {1'b0, count_reg} + alloc_delta - dealloc_delta;
+
+    // Saturate at boundaries
+    wire [8:0] count_next = (new_count[9]) ? 9'd0 :                    // Underflow -> 0
+                            (new_count > {1'b0, MAX_COUNT}) ? MAX_COUNT : // Overflow -> max
+                            new_count[8:0];
+
+    // Count register
+    generate for (bit = 0; bit < 9; bit = bit + 1) begin
+        wire d_in = rst ? 1'b0 : count_next[bit];
+        dff cnt_ff(
+            .d(d_in),
+            .clk(clk),
+            .q(count_reg[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    assign count = count_reg;
+    assign overflow = (new_count > {1'b0, MAX_COUNT});
+    assign underflow = new_count[9];
+endmodule
+
+// Fairness monitor for competitive resources
+// Tracks long-term usage to prevent starvation
+module fairness_monitor(
+    input clk,
+    input rst,
+
+    // Per-thread allocation counts (accumulated)
+    input [31:0] t0_alloc_total,
+    input [31:0] t1_alloc_total,
+
+    // Fairness threshold (percentage difference tolerated, 0-100)
+    input [6:0] threshold,
+
+    // Fairness status
+    output t0_starving,    // T0 getting less than fair share
+    output t1_starving,    // T1 getting less than fair share
+    output imbalanced      // Significant imbalance detected
+);
+    // Calculate difference
+    wire t0_more = (t0_alloc_total > t1_alloc_total);
+    wire [31:0] diff = t0_more ? (t0_alloc_total - t1_alloc_total) :
+                                 (t1_alloc_total - t0_alloc_total);
+
+    // Total allocations
+    wire [32:0] total = {1'b0, t0_alloc_total} + {1'b0, t1_alloc_total};
+
+    // Check if difference exceeds threshold percentage
+    // diff/total > threshold/100
+    // diff * 100 > threshold * total
+    wire [38:0] diff_scaled = {7'b0, diff} * 39'd100;
+    wire [39:0] threshold_scaled = {8'b0, total[31:0]} * {33'b0, threshold[5:0]};
+
+    assign imbalanced = (diff_scaled > threshold_scaled[38:0]);
+    assign t0_starving = imbalanced & ~t0_more;
+    assign t1_starving = imbalanced & t0_more;
+endmodule
+
+// Complete resource partitioner
+module resource_partitioner(
+    input clk,
+    input rst,
+    input smt_enabled,
+
+    // ROB partition (static)
+    input [7:0] t0_rob_count,
+    input [7:0] t1_rob_count,
+    input [3:0] t0_rob_request,
+    input [3:0] t1_rob_request,
+    output t0_rob_can_alloc,
+    output t1_rob_can_alloc,
+    output [7:0] t0_rob_available,
+    output [7:0] t1_rob_available,
+
+    // LQ partition (dynamic)
+    input [6:0] t0_lq_count,
+    input [6:0] t1_lq_count,
+    input [2:0] t0_lq_request,
+    input [2:0] t1_lq_request,
+    output t0_lq_can_alloc,
+    output t1_lq_can_alloc,
+    output [6:0] t0_lq_available,
+    output [6:0] t1_lq_available,
+
+    // SQ partition (dynamic)
+    input [5:0] t0_sq_count,
+    input [5:0] t1_sq_count,
+    input [2:0] t0_sq_request,
+    input [2:0] t1_sq_request,
+    output t0_sq_can_alloc,
+    output t1_sq_can_alloc,
+    output [5:0] t0_sq_available,
+    output [5:0] t1_sq_available,
+
+    // IQ partition (competitive)
+    input [6:0] t0_iq_count,
+    input [6:0] t1_iq_count,
+    input [3:0] t0_iq_request,
+    input [3:0] t1_iq_request,
+    output t0_iq_can_alloc,
+    output t1_iq_can_alloc,
+    output [6:0] iq_free,
+
+    // PRF partition (competitive)
+    input [8:0] t0_int_prf_count,
+    input [8:0] t1_int_prf_count,
+    input [7:0] t0_fp_prf_count,
+    input [7:0] t1_fp_prf_count,
+    input [6:0] t0_vec_prf_count,
+    input [6:0] t1_vec_prf_count,
+    input [3:0] t0_int_prf_request,
+    input [3:0] t1_int_prf_request,
+    input [2:0] t0_fp_prf_request,
+    input [2:0] t1_fp_prf_request,
+    input [1:0] t0_vec_prf_request,
+    input [1:0] t1_vec_prf_request,
+    output t0_int_prf_can_alloc,
+    output t1_int_prf_can_alloc,
+    output t0_fp_prf_can_alloc,
+    output t1_fp_prf_can_alloc,
+    output t0_vec_prf_can_alloc,
+    output t1_vec_prf_can_alloc,
+    output [8:0] int_prf_free,
+    output [7:0] fp_prf_free,
+    output [6:0] vec_prf_free,
+
+    // Dispatch stall outputs
+    output t0_dispatch_stall,
+    output t1_dispatch_stall,
+    output [3:0] t0_stall_reason,
+    output [3:0] t1_stall_reason
+);
+    // ROB checker (static partition)
+    rob_partition_checker rob_part(
+        .t0_count(t0_rob_count),
+        .t1_count(t1_rob_count),
+        .t0_request(t0_rob_request),
+        .t1_request(t1_rob_request),
+        .t0_can_alloc(t0_rob_can_alloc),
+        .t1_can_alloc(t1_rob_can_alloc),
+        .t0_available(t0_rob_available),
+        .t1_available(t1_rob_available)
+    );
+
+    // LQ checker (dynamic partition)
+    wire t0_lq_at_min, t1_lq_at_min;
+    lq_partition_checker lq_part(
+        .t0_count(t0_lq_count),
+        .t1_count(t1_lq_count),
+        .t0_request(t0_lq_request),
+        .t1_request(t1_lq_request),
+        .smt_enabled(smt_enabled),
+        .t0_can_alloc(t0_lq_can_alloc),
+        .t1_can_alloc(t1_lq_can_alloc),
+        .t0_available(t0_lq_available),
+        .t1_available(t1_lq_available),
+        .t0_at_min(t0_lq_at_min),
+        .t1_at_min(t1_lq_at_min)
+    );
+
+    // SQ checker (dynamic partition)
+    wire t0_sq_at_min, t1_sq_at_min;
+    sq_partition_checker sq_part(
+        .t0_count(t0_sq_count),
+        .t1_count(t1_sq_count),
+        .t0_request(t0_sq_request),
+        .t1_request(t1_sq_request),
+        .smt_enabled(smt_enabled),
+        .t0_can_alloc(t0_sq_can_alloc),
+        .t1_can_alloc(t1_sq_can_alloc),
+        .t0_available(t0_sq_available),
+        .t1_available(t1_sq_available),
+        .t0_at_min(t0_sq_at_min),
+        .t1_at_min(t1_sq_at_min)
+    );
+
+    // IQ checker (competitive)
+    wire [6:0] t0_iq_available, t1_iq_available;
+    iq_partition_checker iq_part(
+        .t0_count(t0_iq_count),
+        .t1_count(t1_iq_count),
+        .t0_request(t0_iq_request),
+        .t1_request(t1_iq_request),
+        .smt_enabled(smt_enabled),
+        .t0_can_alloc(t0_iq_can_alloc),
+        .t1_can_alloc(t1_iq_can_alloc),
+        .t0_available(t0_iq_available),
+        .t1_available(t1_iq_available),
+        .total_free(iq_free)
+    );
+
+    // PRF checker (competitive)
+    prf_partition_checker prf_part(
+        .t0_int_count(t0_int_prf_count),
+        .t1_int_count(t1_int_prf_count),
+        .t0_fp_count(t0_fp_prf_count),
+        .t1_fp_count(t1_fp_prf_count),
+        .t0_vec_count(t0_vec_prf_count),
+        .t1_vec_count(t1_vec_prf_count),
+        .t0_int_request(t0_int_prf_request),
+        .t1_int_request(t1_int_prf_request),
+        .t0_fp_request(t0_fp_prf_request),
+        .t1_fp_request(t1_fp_prf_request),
+        .t0_vec_request(t0_vec_prf_request),
+        .t1_vec_request(t1_vec_prf_request),
+        .smt_enabled(smt_enabled),
+        .t0_int_can_alloc(t0_int_prf_can_alloc),
+        .t1_int_can_alloc(t1_int_prf_can_alloc),
+        .t0_fp_can_alloc(t0_fp_prf_can_alloc),
+        .t1_fp_can_alloc(t1_fp_prf_can_alloc),
+        .t0_vec_can_alloc(t0_vec_prf_can_alloc),
+        .t1_vec_can_alloc(t1_vec_prf_can_alloc),
+        .int_free(int_prf_free),
+        .fp_free(fp_prf_free),
+        .vec_free(vec_prf_free)
+    );
+
+    // Stall reason encoding
+    // 0000 = no stall
+    // 0001 = ROB full
+    // 0010 = LQ full
+    // 0011 = SQ full
+    // 0100 = IQ full
+    // 0101 = INT PRF full
+    // 0110 = FP PRF full
+    // 0111 = VEC PRF full
+
+    // T0 stall detection
+    wire t0_stall_rob = ~t0_rob_can_alloc & (t0_rob_request != 4'd0);
+    wire t0_stall_lq = ~t0_lq_can_alloc & (t0_lq_request != 3'd0);
+    wire t0_stall_sq = ~t0_sq_can_alloc & (t0_sq_request != 3'd0);
+    wire t0_stall_iq = ~t0_iq_can_alloc & (t0_iq_request != 4'd0);
+    wire t0_stall_int = ~t0_int_prf_can_alloc & (t0_int_prf_request != 4'd0);
+    wire t0_stall_fp = ~t0_fp_prf_can_alloc & (t0_fp_prf_request != 3'd0);
+    wire t0_stall_vec = ~t0_vec_prf_can_alloc & (t0_vec_prf_request != 2'd0);
+
+    assign t0_dispatch_stall = t0_stall_rob | t0_stall_lq | t0_stall_sq |
+                               t0_stall_iq | t0_stall_int | t0_stall_fp | t0_stall_vec;
+
+    // Priority encode stall reason for T0
+    assign t0_stall_reason = t0_stall_rob ? 4'b0001 :
+                             t0_stall_lq ? 4'b0010 :
+                             t0_stall_sq ? 4'b0011 :
+                             t0_stall_iq ? 4'b0100 :
+                             t0_stall_int ? 4'b0101 :
+                             t0_stall_fp ? 4'b0110 :
+                             t0_stall_vec ? 4'b0111 :
+                             4'b0000;
+
+    // T1 stall detection
+    wire t1_stall_rob = ~t1_rob_can_alloc & (t1_rob_request != 4'd0);
+    wire t1_stall_lq = ~t1_lq_can_alloc & (t1_lq_request != 3'd0);
+    wire t1_stall_sq = ~t1_sq_can_alloc & (t1_sq_request != 3'd0);
+    wire t1_stall_iq = ~t1_iq_can_alloc & (t1_iq_request != 4'd0);
+    wire t1_stall_int = ~t1_int_prf_can_alloc & (t1_int_prf_request != 4'd0);
+    wire t1_stall_fp = ~t1_fp_prf_can_alloc & (t1_fp_prf_request != 3'd0);
+    wire t1_stall_vec = ~t1_vec_prf_can_alloc & (t1_vec_prf_request != 2'd0);
+
+    assign t1_dispatch_stall = t1_stall_rob | t1_stall_lq | t1_stall_sq |
+                               t1_stall_iq | t1_stall_int | t1_stall_fp | t1_stall_vec;
+
+    assign t1_stall_reason = t1_stall_rob ? 4'b0001 :
+                             t1_stall_lq ? 4'b0010 :
+                             t1_stall_sq ? 4'b0011 :
+                             t1_stall_iq ? 4'b0100 :
+                             t1_stall_int ? 4'b0101 :
+                             t1_stall_fp ? 4'b0110 :
+                             t1_stall_vec ? 4'b0111 :
+                             4'b0000;
+endmodule

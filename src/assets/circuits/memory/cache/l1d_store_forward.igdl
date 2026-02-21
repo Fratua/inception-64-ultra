@@ -1,0 +1,198 @@
+// ABOUTME: Store-to-load forwarding CAM per spec Section 5.2.
+// ABOUTME: Checks store queue for forwarding opportunities, handles partial matches.
+
+// Single store queue entry comparison
+module stfwd_compare(
+    // Load request
+    input [63:0] load_addr,
+    input [2:0] load_size,
+
+    // Store entry
+    input sq_valid,
+    input sq_addr_valid,
+    input sq_data_valid,
+    input [63:0] sq_addr,
+    input [63:0] sq_data,
+    input [2:0] sq_size,
+    input sq_older,            // Store is older than load (should forward)
+
+    // Match results
+    output full_match,         // Complete overlap, can forward
+    output partial_match,      // Partial overlap, cannot forward (ordering hazard)
+    output [63:0] forward_data // Data to forward
+);
+    // Address match at cache line level
+    wire line_match = (load_addr[63:6] == sq_addr[63:6]);
+
+    // Compute byte ranges
+    wire [5:0] load_start = load_addr[5:0];
+    wire [5:0] load_end = load_addr[5:0] + (
+        (load_size == 3'b000) ? 6'd0 :   // Byte
+        (load_size == 3'b001) ? 6'd1 :   // Half
+        (load_size == 3'b010) ? 6'd3 :   // Word
+        6'd7                              // Double
+    );
+
+    wire [5:0] store_start = sq_addr[5:0];
+    wire [5:0] store_end = sq_addr[5:0] + (
+        (sq_size == 3'b000) ? 6'd0 :
+        (sq_size == 3'b001) ? 6'd1 :
+        (sq_size == 3'b010) ? 6'd3 :
+        6'd7
+    );
+
+    // Check overlap: ranges overlap if start1 <= end2 && start2 <= end1
+    wire ranges_overlap = (load_start <= store_end) & (store_start <= load_end);
+
+    // Full match: store completely covers load
+    wire full_coverage = (store_start <= load_start) & (store_end >= load_end);
+
+    // Effective match
+    wire active = sq_valid & sq_addr_valid & sq_older;
+    assign full_match = active & sq_data_valid & line_match & ranges_overlap & full_coverage;
+    assign partial_match = active & line_match & ranges_overlap & ~full_coverage;
+
+    // Align store data for forwarding
+    // Store data is right-aligned in sq_data based on sq_size
+    // Need to shift to match load's position
+    wire [5:0] shift_amount = load_start - store_start;
+
+    // Shift store data right (if load starts after store) or left (if before)
+    wire load_after_store = (load_start >= store_start);
+    wire [5:0] abs_shift = load_after_store ? shift_amount : (store_start - load_start);
+
+    // Forward data - simple case: same address/size
+    wire same_addr = (load_addr == sq_addr);
+    wire same_size = (load_size == sq_size);
+
+    assign forward_data = (same_addr & same_size) ? sq_data :
+                         load_after_store ? (sq_data >> {abs_shift, 3'b0}) :
+                         (sq_data << {abs_shift, 3'b0});
+endmodule
+
+// Priority encoder for youngest older store (for forwarding)
+module stfwd_priority_56(
+    input [55:0] match,
+    input [55:0] younger_mask,  // Mask of stores younger than load
+    output hit,
+    output [5:0] hit_idx
+);
+    // We want the youngest store that's older than the load
+    // That means highest index among stores NOT in younger_mask
+    wire [55:0] candidates = match & ~younger_mask;
+
+    assign hit = |candidates;
+
+    // Priority encoder from high to low (youngest older store)
+    assign hit_idx = candidates[55] ? 6'd55 : candidates[54] ? 6'd54 :
+                    candidates[53] ? 6'd53 : candidates[52] ? 6'd52 :
+                    candidates[51] ? 6'd51 : candidates[50] ? 6'd50 :
+                    candidates[49] ? 6'd49 : candidates[48] ? 6'd48 :
+                    candidates[47] ? 6'd47 : candidates[46] ? 6'd46 :
+                    candidates[45] ? 6'd45 : candidates[44] ? 6'd44 :
+                    candidates[43] ? 6'd43 : candidates[42] ? 6'd42 :
+                    candidates[41] ? 6'd41 : candidates[40] ? 6'd40 :
+                    candidates[39] ? 6'd39 : candidates[38] ? 6'd38 :
+                    candidates[37] ? 6'd37 : candidates[36] ? 6'd36 :
+                    candidates[35] ? 6'd35 : candidates[34] ? 6'd34 :
+                    candidates[33] ? 6'd33 : candidates[32] ? 6'd32 :
+                    candidates[31] ? 6'd31 : candidates[30] ? 6'd30 :
+                    candidates[29] ? 6'd29 : candidates[28] ? 6'd28 :
+                    candidates[27] ? 6'd27 : candidates[26] ? 6'd26 :
+                    candidates[25] ? 6'd25 : candidates[24] ? 6'd24 :
+                    candidates[23] ? 6'd23 : candidates[22] ? 6'd22 :
+                    candidates[21] ? 6'd21 : candidates[20] ? 6'd20 :
+                    candidates[19] ? 6'd19 : candidates[18] ? 6'd18 :
+                    candidates[17] ? 6'd17 : candidates[16] ? 6'd16 :
+                    candidates[15] ? 6'd15 : candidates[14] ? 6'd14 :
+                    candidates[13] ? 6'd13 : candidates[12] ? 6'd12 :
+                    candidates[11] ? 6'd11 : candidates[10] ? 6'd10 :
+                    candidates[9] ? 6'd9 : candidates[8] ? 6'd8 :
+                    candidates[7] ? 6'd7 : candidates[6] ? 6'd6 :
+                    candidates[5] ? 6'd5 : candidates[4] ? 6'd4 :
+                    candidates[3] ? 6'd3 : candidates[2] ? 6'd2 :
+                    candidates[1] ? 6'd1 : 6'd0;
+endmodule
+
+// Complete store forwarding unit
+module l1d_store_forward(
+    // Load requests (2 ports)
+    input [1:0] load_valid,
+    input [63:0] load_addr[1:0],
+    input [2:0] load_size[1:0],
+    input [6:0] load_lq_idx[1:0],
+
+    // Store queue state
+    input [55:0] sq_valid,
+    input [55:0] sq_addr_valid,
+    input [55:0] sq_data_valid,
+    input [63:0] sq_addr[55:0],
+    input [63:0] sq_data[55:0],
+    input [2:0] sq_size[55:0],
+
+    // Store queue head/tail for age comparison
+    input [5:0] sq_head,
+    input [5:0] sq_tail,
+
+    // Load's store queue position (for age comparison)
+    input [5:0] load_sq_pos[1:0],
+
+    // Forward results
+    output [1:0] forward_valid,     // Can forward
+    output [1:0] forward_partial,   // Partial overlap (ordering violation)
+    output [63:0] forward_data[1:0],
+    output [5:0] forward_sq_idx[1:0]
+);
+    // Process both load ports
+    generate for (p = 0; p < 2; p = p + 1) begin
+        // Compute younger mask for this load
+        // Stores with index >= load_sq_pos are younger
+        wire [55:0] younger_mask;
+        generate for (i = 0; i < 56; i = i + 1) begin
+            // Simple comparison (assumes no wrap-around for now)
+            assign younger_mask[i] = (i >= load_sq_pos[p]);
+        end endgenerate
+
+        // Compare against all store queue entries
+        wire [55:0] full_matches;
+        wire [55:0] partial_matches;
+        wire [63:0] fwd_data_per_entry[55:0];
+
+        generate for (i = 0; i < 56; i = i + 1) begin
+            stfwd_compare cmp(
+                .load_addr(load_addr[p]),
+                .load_size(load_size[p]),
+                .sq_valid(sq_valid[i]),
+                .sq_addr_valid(sq_addr_valid[i]),
+                .sq_data_valid(sq_data_valid[i]),
+                .sq_addr(sq_addr[i]),
+                .sq_data(sq_data[i]),
+                .sq_size(sq_size[i]),
+                .sq_older(~younger_mask[i]),
+                .full_match(full_matches[i]),
+                .partial_match(partial_matches[i]),
+                .forward_data(fwd_data_per_entry[i])
+            );
+        end endgenerate
+
+        // Find youngest matching older store
+        wire fwd_hit;
+        wire [5:0] fwd_idx;
+
+        stfwd_priority_56 priority(
+            .match(full_matches),
+            .younger_mask(younger_mask),
+            .hit(fwd_hit),
+            .hit_idx(fwd_idx)
+        );
+
+        // Check for any partial matches (ordering violation)
+        wire any_partial = |(partial_matches & ~younger_mask);
+
+        // Results
+        assign forward_valid[p] = load_valid[p] & fwd_hit & ~any_partial;
+        assign forward_partial[p] = load_valid[p] & any_partial;
+        assign forward_data[p] = fwd_data_per_entry[fwd_idx];
+        assign forward_sq_idx[p] = fwd_idx;
+    end endgenerate
+endmodule

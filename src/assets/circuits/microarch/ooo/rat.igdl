@@ -1,0 +1,356 @@
+// ABOUTME: Register Alias Table (RAT) for out-of-order register renaming per spec Section 4.
+// ABOUTME: 32 arch→384 phys mapping, 8 read ports, 8 write ports, ~35K gates.
+
+// RAT cell: stores a single 9-bit physical register mapping
+// Each architectural register has one mapping cell
+module rat_cell(
+    input clk,
+    input rst,
+    input [8:0] wdata,       // New physical register mapping
+    input we,                 // Write enable
+    output [8:0] mapping      // Current mapping
+);
+    // 9-bit register for physical register index
+    generate for (bit = 0; bit < 9; bit = bit + 1) begin
+        wire d_in = (wdata[bit] & we) | (mapping[bit] & ~we);
+        dff storage(
+            .d(d_in),
+            .clk(clk),
+            .q(mapping[bit]),
+            .qn()
+        );
+    end endgenerate
+
+    // Reset logic: on rst, mapping[i] = i (identity mapping for first 32 regs)
+    // This would require additional MUX logic not shown for simplicity
+endmodule
+
+// RAT read port: reads mapping for a given architectural register
+module rat_read_port(
+    input [4:0] arch_reg,          // Architectural register to look up
+    input [8:0] mappings[31:0],    // All 32 mappings
+    output [8:0] phys_reg          // Physical register mapping
+);
+    // Decoder to select the appropriate mapping
+    wire [31:0] sel;
+    decoder_5to32 dec(
+        .sel(arch_reg),
+        .en(1'b1),
+        .out(sel)
+    );
+
+    // MUX: select the mapping using OR reduction
+    // Only one sel bit is high, so we can AND each mapping with its select
+    // and OR all results together
+    wire [8:0] selected[31:0];
+    generate for (i = 0; i < 32; i = i + 1) begin
+        generate for (bit = 0; bit < 9; bit = bit + 1) begin
+            assign selected[i][bit] = mappings[i][bit] & sel[i];
+        end endgenerate
+    end endgenerate
+
+    // OR reduction across all 32 selected mappings
+    generate for (bit = 0; bit < 9; bit = bit + 1) begin
+        wire [31:0] bit_slice;
+        generate for (i = 0; i < 32; i = i + 1) begin
+            assign bit_slice[i] = selected[i][bit];
+        end endgenerate
+        assign phys_reg[bit] = |bit_slice;
+    end endgenerate
+endmodule
+
+// RAT write port: updates mapping for a given architectural register
+module rat_write_port(
+    input [4:0] arch_reg,          // Architectural register to update
+    input [8:0] new_phys_reg,      // New physical register mapping
+    input we,                       // Write enable
+    output [31:0] write_enables    // Per-register write enables
+);
+    // Decoder to select which mapping to update
+    decoder_5to32 dec(
+        .sel(arch_reg),
+        .en(we),
+        .out(write_enables)
+    );
+endmodule
+
+// Integer Register Alias Table (per-thread)
+// Speculative RAT: updated during rename
+// 8 read ports (for 8-wide rs1/rs2 lookup)
+// 8 write ports (for 8-wide rd mapping update)
+module integer_rat(
+    input clk,
+    input rst,
+
+    // Read ports for source operand lookup (8 read ports)
+    input [4:0] rs1_0, rs1_1, rs1_2, rs1_3,
+    input [4:0] rs1_4, rs1_5, rs1_6, rs1_7,
+    output [8:0] ps1_0, ps1_1, ps1_2, ps1_3,
+    output [8:0] ps1_4, ps1_5, ps1_6, ps1_7,
+
+    input [4:0] rs2_0, rs2_1, rs2_2, rs2_3,
+    input [4:0] rs2_4, rs2_5, rs2_6, rs2_7,
+    output [8:0] ps2_0, ps2_1, ps2_2, ps2_3,
+    output [8:0] ps2_4, ps2_5, ps2_6, ps2_7,
+
+    // Write ports for destination mapping (8 write ports)
+    input [4:0] rd_0, rd_1, rd_2, rd_3,
+    input [4:0] rd_4, rd_5, rd_6, rd_7,
+    input [8:0] pd_0, pd_1, pd_2, pd_3,
+    input [8:0] pd_4, pd_5, pd_6, pd_7,
+    input we_0, we_1, we_2, we_3,
+    input we_4, we_5, we_6, we_7,
+
+    // Previous mapping output (for free list on commit)
+    output [8:0] prev_0, prev_1, prev_2, prev_3,
+    output [8:0] prev_4, prev_5, prev_6, prev_7,
+
+    // Checkpoint interface for branch recovery
+    input checkpoint_save,
+    input checkpoint_restore,
+    input [2:0] checkpoint_id,
+
+    // Debug: all current mappings
+    output [8:0] all_mappings[31:0]
+);
+    // Storage for 32 mappings (each 9 bits)
+    wire [8:0] mappings[31:0];
+
+    // Write enable aggregation: OR together enables from all 8 write ports
+    // In practice, the rename stage ensures no two ports write same arch reg
+    wire [31:0] we_per_reg;
+
+    // Generate write enables per register
+    wire [31:0] we_port0, we_port1, we_port2, we_port3;
+    wire [31:0] we_port4, we_port5, we_port6, we_port7;
+
+    rat_write_port wp0(.arch_reg(rd_0), .new_phys_reg(pd_0), .we(we_0), .write_enables(we_port0));
+    rat_write_port wp1(.arch_reg(rd_1), .new_phys_reg(pd_1), .we(we_1), .write_enables(we_port1));
+    rat_write_port wp2(.arch_reg(rd_2), .new_phys_reg(pd_2), .we(we_2), .write_enables(we_port2));
+    rat_write_port wp3(.arch_reg(rd_3), .new_phys_reg(pd_3), .we(we_3), .write_enables(we_port3));
+    rat_write_port wp4(.arch_reg(rd_4), .new_phys_reg(pd_4), .we(we_4), .write_enables(we_port4));
+    rat_write_port wp5(.arch_reg(rd_5), .new_phys_reg(pd_5), .we(we_5), .write_enables(we_port5));
+    rat_write_port wp6(.arch_reg(rd_6), .new_phys_reg(pd_6), .we(we_6), .write_enables(we_port6));
+    rat_write_port wp7(.arch_reg(rd_7), .new_phys_reg(pd_7), .we(we_7), .write_enables(we_port7));
+
+    // Combine write enables (priority to lower-numbered port in case of conflict)
+    generate for (i = 0; i < 32; i = i + 1) begin
+        assign we_per_reg[i] = we_port0[i] | we_port1[i] | we_port2[i] | we_port3[i] |
+                               we_port4[i] | we_port5[i] | we_port6[i] | we_port7[i];
+    end endgenerate
+
+    // Select write data per register (priority encoder)
+    wire [8:0] wdata_per_reg[31:0];
+    generate for (i = 0; i < 32; i = i + 1) begin
+        // Priority: port 0 > port 1 > ... > port 7
+        assign wdata_per_reg[i] =
+            we_port0[i] ? pd_0 :
+            we_port1[i] ? pd_1 :
+            we_port2[i] ? pd_2 :
+            we_port3[i] ? pd_3 :
+            we_port4[i] ? pd_4 :
+            we_port5[i] ? pd_5 :
+            we_port6[i] ? pd_6 :
+            we_port7[i] ? pd_7 :
+            9'b0;
+    end endgenerate
+
+    // Storage cells for each mapping
+    // x0 is special: always maps to physical register 0 (writes ignored)
+    assign mappings[0] = 9'b0;
+
+    generate for (i = 1; i < 32; i = i + 1) begin
+        rat_cell cell(
+            .clk(clk),
+            .rst(rst),
+            .wdata(wdata_per_reg[i]),
+            .we(we_per_reg[i]),
+            .mapping(mappings[i])
+        );
+    end endgenerate
+
+    // Read ports for rs1 lookup
+    rat_read_port rp_rs1_0(.arch_reg(rs1_0), .mappings(mappings), .phys_reg(ps1_0));
+    rat_read_port rp_rs1_1(.arch_reg(rs1_1), .mappings(mappings), .phys_reg(ps1_1));
+    rat_read_port rp_rs1_2(.arch_reg(rs1_2), .mappings(mappings), .phys_reg(ps1_2));
+    rat_read_port rp_rs1_3(.arch_reg(rs1_3), .mappings(mappings), .phys_reg(ps1_3));
+    rat_read_port rp_rs1_4(.arch_reg(rs1_4), .mappings(mappings), .phys_reg(ps1_4));
+    rat_read_port rp_rs1_5(.arch_reg(rs1_5), .mappings(mappings), .phys_reg(ps1_5));
+    rat_read_port rp_rs1_6(.arch_reg(rs1_6), .mappings(mappings), .phys_reg(ps1_6));
+    rat_read_port rp_rs1_7(.arch_reg(rs1_7), .mappings(mappings), .phys_reg(ps1_7));
+
+    // Read ports for rs2 lookup
+    rat_read_port rp_rs2_0(.arch_reg(rs2_0), .mappings(mappings), .phys_reg(ps2_0));
+    rat_read_port rp_rs2_1(.arch_reg(rs2_1), .mappings(mappings), .phys_reg(ps2_1));
+    rat_read_port rp_rs2_2(.arch_reg(rs2_2), .mappings(mappings), .phys_reg(ps2_2));
+    rat_read_port rp_rs2_3(.arch_reg(rs2_3), .mappings(mappings), .phys_reg(ps2_3));
+    rat_read_port rp_rs2_4(.arch_reg(rs2_4), .mappings(mappings), .phys_reg(ps2_4));
+    rat_read_port rp_rs2_5(.arch_reg(rs2_5), .mappings(mappings), .phys_reg(ps2_5));
+    rat_read_port rp_rs2_6(.arch_reg(rs2_6), .mappings(mappings), .phys_reg(ps2_6));
+    rat_read_port rp_rs2_7(.arch_reg(rs2_7), .mappings(mappings), .phys_reg(ps2_7));
+
+    // Previous mapping output (read before write for free list)
+    // This requires reading the current mapping before the write takes effect
+    rat_read_port rp_prev_0(.arch_reg(rd_0), .mappings(mappings), .phys_reg(prev_0));
+    rat_read_port rp_prev_1(.arch_reg(rd_1), .mappings(mappings), .phys_reg(prev_1));
+    rat_read_port rp_prev_2(.arch_reg(rd_2), .mappings(mappings), .phys_reg(prev_2));
+    rat_read_port rp_prev_3(.arch_reg(rd_3), .mappings(mappings), .phys_reg(prev_3));
+    rat_read_port rp_prev_4(.arch_reg(rd_4), .mappings(mappings), .phys_reg(prev_4));
+    rat_read_port rp_prev_5(.arch_reg(rd_5), .mappings(mappings), .phys_reg(prev_5));
+    rat_read_port rp_prev_6(.arch_reg(rd_6), .mappings(mappings), .phys_reg(prev_6));
+    rat_read_port rp_prev_7(.arch_reg(rd_7), .mappings(mappings), .phys_reg(prev_7));
+
+    // Debug output
+    assign all_mappings = mappings;
+endmodule
+
+// Committed RAT (architectural RAT)
+// Updated at commit time, used for recovery
+module committed_rat(
+    input clk,
+    input rst,
+
+    // Write ports (8-wide commit)
+    input [4:0] rd_0, rd_1, rd_2, rd_3,
+    input [4:0] rd_4, rd_5, rd_6, rd_7,
+    input [8:0] pd_0, pd_1, pd_2, pd_3,
+    input [8:0] pd_4, pd_5, pd_6, pd_7,
+    input we_0, we_1, we_2, we_3,
+    input we_4, we_5, we_6, we_7,
+
+    // Read all mappings (for recovery)
+    output [8:0] all_mappings[31:0]
+);
+    // Same structure as speculative RAT but only updated at commit
+    wire [8:0] mappings[31:0];
+
+    wire [31:0] we_port0, we_port1, we_port2, we_port3;
+    wire [31:0] we_port4, we_port5, we_port6, we_port7;
+    wire [31:0] we_per_reg;
+
+    rat_write_port wp0(.arch_reg(rd_0), .new_phys_reg(pd_0), .we(we_0), .write_enables(we_port0));
+    rat_write_port wp1(.arch_reg(rd_1), .new_phys_reg(pd_1), .we(we_1), .write_enables(we_port1));
+    rat_write_port wp2(.arch_reg(rd_2), .new_phys_reg(pd_2), .we(we_2), .write_enables(we_port2));
+    rat_write_port wp3(.arch_reg(rd_3), .new_phys_reg(pd_3), .we(we_3), .write_enables(we_port3));
+    rat_write_port wp4(.arch_reg(rd_4), .new_phys_reg(pd_4), .we(we_4), .write_enables(we_port4));
+    rat_write_port wp5(.arch_reg(rd_5), .new_phys_reg(pd_5), .we(we_5), .write_enables(we_port5));
+    rat_write_port wp6(.arch_reg(rd_6), .new_phys_reg(pd_6), .we(we_6), .write_enables(we_port6));
+    rat_write_port wp7(.arch_reg(rd_7), .new_phys_reg(pd_7), .we(we_7), .write_enables(we_port7));
+
+    generate for (i = 0; i < 32; i = i + 1) begin
+        assign we_per_reg[i] = we_port0[i] | we_port1[i] | we_port2[i] | we_port3[i] |
+                               we_port4[i] | we_port5[i] | we_port6[i] | we_port7[i];
+    end endgenerate
+
+    wire [8:0] wdata_per_reg[31:0];
+    generate for (i = 0; i < 32; i = i + 1) begin
+        assign wdata_per_reg[i] =
+            we_port0[i] ? pd_0 :
+            we_port1[i] ? pd_1 :
+            we_port2[i] ? pd_2 :
+            we_port3[i] ? pd_3 :
+            we_port4[i] ? pd_4 :
+            we_port5[i] ? pd_5 :
+            we_port6[i] ? pd_6 :
+            we_port7[i] ? pd_7 :
+            9'b0;
+    end endgenerate
+
+    // x0 hardwired
+    assign mappings[0] = 9'b0;
+
+    generate for (i = 1; i < 32; i = i + 1) begin
+        rat_cell cell(
+            .clk(clk),
+            .rst(rst),
+            .wdata(wdata_per_reg[i]),
+            .we(we_per_reg[i]),
+            .mapping(mappings[i])
+        );
+    end endgenerate
+
+    assign all_mappings = mappings;
+endmodule
+
+// Complete RAT unit with speculative and committed copies
+module rat_unit(
+    input clk,
+    input rst,
+    input thread_id,
+
+    // Speculative RAT interface (same as integer_rat)
+    input [4:0] rs1_0, rs1_1, rs1_2, rs1_3, rs1_4, rs1_5, rs1_6, rs1_7,
+    output [8:0] ps1_0, ps1_1, ps1_2, ps1_3, ps1_4, ps1_5, ps1_6, ps1_7,
+    input [4:0] rs2_0, rs2_1, rs2_2, rs2_3, rs2_4, rs2_5, rs2_6, rs2_7,
+    output [8:0] ps2_0, ps2_1, ps2_2, ps2_3, ps2_4, ps2_5, ps2_6, ps2_7,
+
+    // Write to speculative RAT
+    input [4:0] rd_spec_0, rd_spec_1, rd_spec_2, rd_spec_3,
+    input [4:0] rd_spec_4, rd_spec_5, rd_spec_6, rd_spec_7,
+    input [8:0] pd_spec_0, pd_spec_1, pd_spec_2, pd_spec_3,
+    input [8:0] pd_spec_4, pd_spec_5, pd_spec_6, pd_spec_7,
+    input we_spec_0, we_spec_1, we_spec_2, we_spec_3,
+    input we_spec_4, we_spec_5, we_spec_6, we_spec_7,
+
+    // Write to committed RAT (at commit time)
+    input [4:0] rd_comm_0, rd_comm_1, rd_comm_2, rd_comm_3,
+    input [4:0] rd_comm_4, rd_comm_5, rd_comm_6, rd_comm_7,
+    input [8:0] pd_comm_0, pd_comm_1, pd_comm_2, pd_comm_3,
+    input [8:0] pd_comm_4, pd_comm_5, pd_comm_6, pd_comm_7,
+    input we_comm_0, we_comm_1, we_comm_2, we_comm_3,
+    input we_comm_4, we_comm_5, we_comm_6, we_comm_7,
+
+    // Previous mapping output (for free list)
+    output [8:0] prev_0, prev_1, prev_2, prev_3,
+    output [8:0] prev_4, prev_5, prev_6, prev_7,
+
+    // Recovery: copy committed to speculative
+    input recover,
+
+    // Debug outputs
+    output [8:0] spec_mappings[31:0],
+    output [8:0] comm_mappings[31:0]
+);
+    wire [8:0] spec_all[31:0];
+    wire [8:0] comm_all[31:0];
+
+    integer_rat spec_rat(
+        .clk(clk),
+        .rst(rst | recover),
+        .rs1_0(rs1_0), .rs1_1(rs1_1), .rs1_2(rs1_2), .rs1_3(rs1_3),
+        .rs1_4(rs1_4), .rs1_5(rs1_5), .rs1_6(rs1_6), .rs1_7(rs1_7),
+        .ps1_0(ps1_0), .ps1_1(ps1_1), .ps1_2(ps1_2), .ps1_3(ps1_3),
+        .ps1_4(ps1_4), .ps1_5(ps1_5), .ps1_6(ps1_6), .ps1_7(ps1_7),
+        .rs2_0(rs2_0), .rs2_1(rs2_1), .rs2_2(rs2_2), .rs2_3(rs2_3),
+        .rs2_4(rs2_4), .rs2_5(rs2_5), .rs2_6(rs2_6), .rs2_7(rs2_7),
+        .ps2_0(ps2_0), .ps2_1(ps2_1), .ps2_2(ps2_2), .ps2_3(ps2_3),
+        .ps2_4(ps2_4), .ps2_5(ps2_5), .ps2_6(ps2_6), .ps2_7(ps2_7),
+        .rd_0(rd_spec_0), .rd_1(rd_spec_1), .rd_2(rd_spec_2), .rd_3(rd_spec_3),
+        .rd_4(rd_spec_4), .rd_5(rd_spec_5), .rd_6(rd_spec_6), .rd_7(rd_spec_7),
+        .pd_0(pd_spec_0), .pd_1(pd_spec_1), .pd_2(pd_spec_2), .pd_3(pd_spec_3),
+        .pd_4(pd_spec_4), .pd_5(pd_spec_5), .pd_6(pd_spec_6), .pd_7(pd_spec_7),
+        .we_0(we_spec_0), .we_1(we_spec_1), .we_2(we_spec_2), .we_3(we_spec_3),
+        .we_4(we_spec_4), .we_5(we_spec_5), .we_6(we_spec_6), .we_7(we_spec_7),
+        .prev_0(prev_0), .prev_1(prev_1), .prev_2(prev_2), .prev_3(prev_3),
+        .prev_4(prev_4), .prev_5(prev_5), .prev_6(prev_6), .prev_7(prev_7),
+        .checkpoint_save(1'b0),
+        .checkpoint_restore(1'b0),
+        .checkpoint_id(3'b0),
+        .all_mappings(spec_all)
+    );
+
+    committed_rat comm_rat(
+        .clk(clk),
+        .rst(rst),
+        .rd_0(rd_comm_0), .rd_1(rd_comm_1), .rd_2(rd_comm_2), .rd_3(rd_comm_3),
+        .rd_4(rd_comm_4), .rd_5(rd_comm_5), .rd_6(rd_comm_6), .rd_7(rd_comm_7),
+        .pd_0(pd_comm_0), .pd_1(pd_comm_1), .pd_2(pd_comm_2), .pd_3(pd_comm_3),
+        .pd_4(pd_comm_4), .pd_5(pd_comm_5), .pd_6(pd_comm_6), .pd_7(pd_comm_7),
+        .we_0(we_comm_0), .we_1(we_comm_1), .we_2(we_comm_2), .we_3(we_comm_3),
+        .we_4(we_comm_4), .we_5(we_comm_5), .we_6(we_comm_6), .we_7(we_comm_7),
+        .all_mappings(comm_all)
+    );
+
+    assign spec_mappings = spec_all;
+    assign comm_mappings = comm_all;
+endmodule

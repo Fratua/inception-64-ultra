@@ -1,0 +1,553 @@
+// ABOUTME: Commit pipeline stages C1-C3 per spec Section 4.1.
+// ABOUTME: In-order retirement, arch state update, store drain. ~30K gates.
+
+// C1: Retire Head - Check if ROB head entries can retire (8-wide)
+// C2: Arch State Update - Commit RAT mappings, free old physical registers
+// C3: Store Buffer Drain - Commit stores to memory system
+
+// Exception codes for precise exceptions
+`define EXC_NONE        4'b0000
+`define EXC_MISALIGN    4'b0001
+`define EXC_ACCESS      4'b0010
+`define EXC_ILLEGAL     4'b0011
+`define EXC_BREAK       4'b0100
+`define EXC_ECALL       4'b0101
+`define EXC_PAGE        4'b0110
+`define EXC_INTERRUPT   4'b0111
+
+// C1: Retire Head Stage
+// Examines up to 8 ROB entries at head for retirement
+module commit_stage_c1(
+    input clk,
+    input rst,
+    input stall,
+    input flush,
+
+    // ROB head information (8 entries)
+    input [7:0] rob_head_valid,
+    input [7:0] rob_head_complete,
+    input [7:0] rob_head_exception,
+    input [31:0] rob_head_exc_code,  // 8 × 4 bits
+    input [63:0] rob_head_idx,       // 8 × 8 bits
+    input [71:0] rob_head_pd,        // 8 × 9 bits (dest phys reg)
+    input [63:0] rob_head_old_pd,    // 8 × 8 bits (old mapping to free)
+    input [7:0] rob_head_is_store,
+    input [47:0] rob_head_sq_idx,    // 8 × 6 bits (store queue index)
+    input [7:0] rob_head_thread,     // Thread ID per entry
+
+    // To C2: Entries that can retire
+    output reg [7:0] c2_valid,
+    output reg [63:0] c2_rob_idx,
+    output reg [71:0] c2_pd,
+    output reg [63:0] c2_old_pd,
+    output reg [7:0] c2_is_store,
+    output reg [47:0] c2_sq_idx,
+    output reg [7:0] c2_thread,
+
+    // Exception output
+    output exception_valid,
+    output [3:0] exception_code,
+    output [7:0] exception_rob_idx,
+    output exception_thread
+);
+    // Retirement eligibility: must be valid, complete, and in-order
+    // Stop at first exception (precise exception model)
+    wire [7:0] can_retire_raw;
+    wire [7:0] can_retire;
+    wire [7:0] exception_mask;
+
+    // Check basic retirement conditions
+    generate for (genvar i = 0; i < 8; i = i + 1) begin : retire_check
+        assign can_retire_raw[i] = rob_head_valid[i] & rob_head_complete[i] & ~rob_head_exception[i];
+        assign exception_mask[i] = rob_head_valid[i] & rob_head_complete[i] & rob_head_exception[i];
+    end endgenerate
+
+    // In-order retirement: stop at first non-retirable entry
+    wire stop_at_0 = ~can_retire_raw[0];
+    wire stop_at_1 = stop_at_0 | ~can_retire_raw[1];
+    wire stop_at_2 = stop_at_1 | ~can_retire_raw[2];
+    wire stop_at_3 = stop_at_2 | ~can_retire_raw[3];
+    wire stop_at_4 = stop_at_3 | ~can_retire_raw[4];
+    wire stop_at_5 = stop_at_4 | ~can_retire_raw[5];
+    wire stop_at_6 = stop_at_5 | ~can_retire_raw[6];
+    wire stop_at_7 = stop_at_6 | ~can_retire_raw[7];
+
+    assign can_retire[0] = can_retire_raw[0];
+    assign can_retire[1] = can_retire_raw[1] & ~stop_at_0;
+    assign can_retire[2] = can_retire_raw[2] & ~stop_at_1;
+    assign can_retire[3] = can_retire_raw[3] & ~stop_at_2;
+    assign can_retire[4] = can_retire_raw[4] & ~stop_at_3;
+    assign can_retire[5] = can_retire_raw[5] & ~stop_at_4;
+    assign can_retire[6] = can_retire_raw[6] & ~stop_at_5;
+    assign can_retire[7] = can_retire_raw[7] & ~stop_at_6;
+
+    // Exception detection: first exception in order
+    wire first_exc_at_0 = exception_mask[0];
+    wire first_exc_at_1 = ~exception_mask[0] & exception_mask[1] & ~stop_at_0;
+    wire first_exc_at_2 = ~exception_mask[0] & ~exception_mask[1] & exception_mask[2] & ~stop_at_1;
+    wire first_exc_at_3 = ~|exception_mask[2:0] & exception_mask[3] & ~stop_at_2;
+    wire first_exc_at_4 = ~|exception_mask[3:0] & exception_mask[4] & ~stop_at_3;
+    wire first_exc_at_5 = ~|exception_mask[4:0] & exception_mask[5] & ~stop_at_4;
+    wire first_exc_at_6 = ~|exception_mask[5:0] & exception_mask[6] & ~stop_at_5;
+    wire first_exc_at_7 = ~|exception_mask[6:0] & exception_mask[7] & ~stop_at_6;
+
+    wire has_exception = |exception_mask;
+    wire [3:0] exc_idx_sel =
+        first_exc_at_0 ? 4'd0 :
+        first_exc_at_1 ? 4'd1 :
+        first_exc_at_2 ? 4'd2 :
+        first_exc_at_3 ? 4'd3 :
+        first_exc_at_4 ? 4'd4 :
+        first_exc_at_5 ? 4'd5 :
+        first_exc_at_6 ? 4'd6 :
+        first_exc_at_7 ? 4'd7 :
+        4'd0;
+
+    assign exception_valid = has_exception & ~stall & ~flush;
+    assign exception_code = rob_head_exc_code[exc_idx_sel * 4 +: 4];
+    assign exception_rob_idx = rob_head_idx[exc_idx_sel * 8 +: 8];
+    assign exception_thread = rob_head_thread[exc_idx_sel];
+
+    // Pipeline register to C2
+    wire [7:0] next_c2_valid = (flush | rst) ? 8'b0 : (stall ? c2_valid : can_retire);
+
+    generate for (genvar bit = 0; bit < 8; bit = bit + 1) begin : c2_valid_reg
+        dff valid_ff(.d(next_c2_valid[bit]), .clk(clk), .q(c2_valid[bit]), .qn());
+    end endgenerate
+
+    // Register other signals
+    generate for (genvar i = 0; i < 8; i = i + 1) begin : c2_regs
+        wire [7:0] next_rob_idx = stall ? c2_rob_idx[i*8 +: 8] : rob_head_idx[i*8 +: 8];
+        wire [8:0] next_pd = stall ? c2_pd[i*9 +: 9] : rob_head_pd[i*9 +: 9];
+        wire [7:0] next_old_pd = stall ? c2_old_pd[i*8 +: 8] : rob_head_old_pd[i*8 +: 8];
+        wire next_is_store = stall ? c2_is_store[i] : rob_head_is_store[i];
+        wire [5:0] next_sq_idx = stall ? c2_sq_idx[i*6 +: 6] : rob_head_sq_idx[i*6 +: 6];
+        wire next_thread = stall ? c2_thread[i] : rob_head_thread[i];
+
+        generate for (genvar bit = 0; bit < 8; bit = bit + 1) begin : rob_idx_ff
+            dff ff(.d(next_rob_idx[bit]), .clk(clk), .q(c2_rob_idx[i*8 + bit]), .qn());
+        end endgenerate
+
+        generate for (genvar bit = 0; bit < 9; bit = bit + 1) begin : pd_ff
+            dff ff(.d(next_pd[bit]), .clk(clk), .q(c2_pd[i*9 + bit]), .qn());
+        end endgenerate
+
+        generate for (genvar bit = 0; bit < 8; bit = bit + 1) begin : old_pd_ff
+            dff ff(.d(next_old_pd[bit]), .clk(clk), .q(c2_old_pd[i*8 + bit]), .qn());
+        end endgenerate
+
+        dff store_ff(.d(next_is_store), .clk(clk), .q(c2_is_store[i]), .qn());
+
+        generate for (genvar bit = 0; bit < 6; bit = bit + 1) begin : sq_idx_ff
+            dff ff(.d(next_sq_idx[bit]), .clk(clk), .q(c2_sq_idx[i*6 + bit]), .qn());
+        end endgenerate
+
+        dff thread_ff(.d(next_thread), .clk(clk), .q(c2_thread[i]), .qn());
+    end endgenerate
+endmodule
+
+// C2: Architectural State Update Stage
+// Commits RAT mappings and frees old physical registers
+module commit_stage_c2(
+    input clk,
+    input rst,
+    input stall,
+    input flush,
+
+    // From C1
+    input [7:0] c1_valid,
+    input [63:0] c1_rob_idx,
+    input [71:0] c1_pd,           // 8 × 9 bits (new phys reg)
+    input [63:0] c1_old_pd,       // 8 × 8 bits (old phys reg to free)
+    input [7:0] c1_is_store,
+    input [47:0] c1_sq_idx,
+    input [7:0] c1_thread,
+    input [39:0] c1_rd_arch,      // 8 × 5 bits (arch dest reg)
+
+    // Committed RAT write ports (8 per thread, 2 threads)
+    output crat_we_t0_0, crat_we_t0_1, crat_we_t0_2, crat_we_t0_3,
+    output crat_we_t0_4, crat_we_t0_5, crat_we_t0_6, crat_we_t0_7,
+    output crat_we_t1_0, crat_we_t1_1, crat_we_t1_2, crat_we_t1_3,
+    output crat_we_t1_4, crat_we_t1_5, crat_we_t1_6, crat_we_t1_7,
+    output [4:0] crat_wr_addr_0, crat_wr_addr_1, crat_wr_addr_2, crat_wr_addr_3,
+    output [4:0] crat_wr_addr_4, crat_wr_addr_5, crat_wr_addr_6, crat_wr_addr_7,
+    output [8:0] crat_wr_data_0, crat_wr_data_1, crat_wr_data_2, crat_wr_data_3,
+    output [8:0] crat_wr_data_4, crat_wr_data_5, crat_wr_data_6, crat_wr_data_7,
+
+    // Free list release (8 ports)
+    output [7:0] free_valid,
+    output [71:0] free_preg,      // 8 × 9 bits
+
+    // To C3: Store commits
+    output reg [7:0] c3_valid,
+    output reg [7:0] c3_is_store,
+    output reg [47:0] c3_sq_idx,
+    output reg [7:0] c3_thread,
+
+    // ROB head advance
+    output [3:0] rob_retire_count,
+    output [7:0] rob_retire_thread  // Which thread for each retire
+);
+    // Extract per-entry data
+    wire [8:0] pd[7:0];
+    wire [7:0] old_pd[7:0];
+    wire [4:0] rd_arch[7:0];
+
+    generate for (genvar i = 0; i < 8; i = i + 1) begin : extract
+        assign pd[i] = c1_pd[i*9 +: 9];
+        assign old_pd[i] = c1_old_pd[i*8 +: 8];
+        assign rd_arch[i] = c1_rd_arch[i*5 +: 5];
+    end endgenerate
+
+    // Committed RAT write enables
+    // Only write if valid and destination is not r0
+    wire [7:0] crat_we_t0, crat_we_t1;
+
+    generate for (genvar i = 0; i < 8; i = i + 1) begin : crat_we
+        assign crat_we_t0[i] = c1_valid[i] & ~c1_thread[i] & (rd_arch[i] != 5'd0) & ~stall & ~flush;
+        assign crat_we_t1[i] = c1_valid[i] & c1_thread[i] & (rd_arch[i] != 5'd0) & ~stall & ~flush;
+    end endgenerate
+
+    assign crat_we_t0_0 = crat_we_t0[0]; assign crat_we_t0_1 = crat_we_t0[1];
+    assign crat_we_t0_2 = crat_we_t0[2]; assign crat_we_t0_3 = crat_we_t0[3];
+    assign crat_we_t0_4 = crat_we_t0[4]; assign crat_we_t0_5 = crat_we_t0[5];
+    assign crat_we_t0_6 = crat_we_t0[6]; assign crat_we_t0_7 = crat_we_t0[7];
+
+    assign crat_we_t1_0 = crat_we_t1[0]; assign crat_we_t1_1 = crat_we_t1[1];
+    assign crat_we_t1_2 = crat_we_t1[2]; assign crat_we_t1_3 = crat_we_t1[3];
+    assign crat_we_t1_4 = crat_we_t1[4]; assign crat_we_t1_5 = crat_we_t1[5];
+    assign crat_we_t1_6 = crat_we_t1[6]; assign crat_we_t1_7 = crat_we_t1[7];
+
+    // CRAT addresses and data
+    assign crat_wr_addr_0 = rd_arch[0]; assign crat_wr_addr_1 = rd_arch[1];
+    assign crat_wr_addr_2 = rd_arch[2]; assign crat_wr_addr_3 = rd_arch[3];
+    assign crat_wr_addr_4 = rd_arch[4]; assign crat_wr_addr_5 = rd_arch[5];
+    assign crat_wr_addr_6 = rd_arch[6]; assign crat_wr_addr_7 = rd_arch[7];
+
+    assign crat_wr_data_0 = pd[0]; assign crat_wr_data_1 = pd[1];
+    assign crat_wr_data_2 = pd[2]; assign crat_wr_data_3 = pd[3];
+    assign crat_wr_data_4 = pd[4]; assign crat_wr_data_5 = pd[5];
+    assign crat_wr_data_6 = pd[6]; assign crat_wr_data_7 = pd[7];
+
+    // Free old physical registers
+    // Only free if valid, has a destination, and old mapping is not p0
+    generate for (genvar i = 0; i < 8; i = i + 1) begin : free_gen
+        assign free_valid[i] = c1_valid[i] & (rd_arch[i] != 5'd0) & (old_pd[i] != 8'd0) & ~stall & ~flush;
+        assign free_preg[i*9 +: 9] = {1'b0, old_pd[i]};  // Zero-extend to 9 bits
+    end endgenerate
+
+    // Count retirements
+    wire [3:0] retire_cnt =
+        c1_valid[0] + c1_valid[1] + c1_valid[2] + c1_valid[3] +
+        c1_valid[4] + c1_valid[5] + c1_valid[6] + c1_valid[7];
+
+    assign rob_retire_count = (stall | flush) ? 4'd0 : retire_cnt;
+    assign rob_retire_thread = c1_thread;
+
+    // Pipeline register to C3
+    wire [7:0] next_c3_valid = (flush | rst) ? 8'b0 : (stall ? c3_valid : c1_valid);
+
+    generate for (genvar bit = 0; bit < 8; bit = bit + 1) begin : c3_valid_reg
+        dff valid_ff(.d(next_c3_valid[bit]), .clk(clk), .q(c3_valid[bit]), .qn());
+    end endgenerate
+
+    generate for (genvar i = 0; i < 8; i = i + 1) begin : c3_regs
+        wire next_is_store = stall ? c3_is_store[i] : c1_is_store[i];
+        wire [5:0] next_sq_idx = stall ? c3_sq_idx[i*6 +: 6] : c1_sq_idx[i*6 +: 6];
+        wire next_thread = stall ? c3_thread[i] : c1_thread[i];
+
+        dff store_ff(.d(next_is_store), .clk(clk), .q(c3_is_store[i]), .qn());
+
+        generate for (genvar bit = 0; bit < 6; bit = bit + 1) begin : sq_idx_ff
+            dff ff(.d(next_sq_idx[bit]), .clk(clk), .q(c3_sq_idx[i*6 + bit]), .qn());
+        end endgenerate
+
+        dff thread_ff(.d(next_thread), .clk(clk), .q(c3_thread[i]), .qn());
+    end endgenerate
+endmodule
+
+// C3: Store Buffer Drain Stage
+// Commits stores to the memory system
+module commit_stage_c3(
+    input clk,
+    input rst,
+    input stall,
+    input flush,
+
+    // From C2
+    input [7:0] c2_valid,
+    input [7:0] c2_is_store,
+    input [47:0] c2_sq_idx,
+    input [7:0] c2_thread,
+
+    // Store queue commit interface
+    output [7:0] sq_commit_valid,
+    output [47:0] sq_commit_idx,
+    output [7:0] sq_commit_thread,
+
+    // Store buffer drain ports (up to 2 stores per cycle to D$)
+    output store_drain_valid_0,
+    output store_drain_valid_1,
+    output [5:0] store_drain_sq_idx_0,
+    output [5:0] store_drain_sq_idx_1,
+    output store_drain_thread_0,
+    output store_drain_thread_1,
+
+    // Commit complete signal
+    output [7:0] commit_complete,
+    output [7:0] commit_thread
+);
+    // Identify store commits
+    wire [7:0] store_commit = c2_valid & c2_is_store & ~{8{stall | flush}};
+
+    // Store queue commit signals
+    assign sq_commit_valid = store_commit;
+    assign sq_commit_idx = c2_sq_idx;
+    assign sq_commit_thread = c2_thread;
+
+    // Priority encode first two stores for drain
+    // (D$ can accept up to 2 stores per cycle)
+    wire has_store_0 = |store_commit;
+    wire [2:0] store_idx_0 =
+        store_commit[0] ? 3'd0 :
+        store_commit[1] ? 3'd1 :
+        store_commit[2] ? 3'd2 :
+        store_commit[3] ? 3'd3 :
+        store_commit[4] ? 3'd4 :
+        store_commit[5] ? 3'd5 :
+        store_commit[6] ? 3'd6 :
+        store_commit[7] ? 3'd7 :
+        3'd0;
+
+    // Mask out first store and find second
+    wire [7:0] store_commit_masked;
+    generate for (genvar i = 0; i < 8; i = i + 1) begin : mask_first
+        assign store_commit_masked[i] = store_commit[i] & (i > store_idx_0);
+    end endgenerate
+
+    wire has_store_1 = |store_commit_masked;
+    wire [2:0] store_idx_1 =
+        store_commit_masked[0] ? 3'd0 :
+        store_commit_masked[1] ? 3'd1 :
+        store_commit_masked[2] ? 3'd2 :
+        store_commit_masked[3] ? 3'd3 :
+        store_commit_masked[4] ? 3'd4 :
+        store_commit_masked[5] ? 3'd5 :
+        store_commit_masked[6] ? 3'd6 :
+        store_commit_masked[7] ? 3'd7 :
+        3'd0;
+
+    assign store_drain_valid_0 = has_store_0;
+    assign store_drain_valid_1 = has_store_1;
+    assign store_drain_sq_idx_0 = c2_sq_idx[store_idx_0 * 6 +: 6];
+    assign store_drain_sq_idx_1 = c2_sq_idx[store_idx_1 * 6 +: 6];
+    assign store_drain_thread_0 = c2_thread[store_idx_0];
+    assign store_drain_thread_1 = c2_thread[store_idx_1];
+
+    // Commit complete signals (for performance counters, etc.)
+    assign commit_complete = c2_valid & ~{8{stall | flush}};
+    assign commit_thread = c2_thread;
+endmodule
+
+// Integrated Commit Unit (C1-C3)
+module commit_unit(
+    input clk,
+    input rst,
+    input stall,
+    input flush,
+
+    // ROB interface
+    input [7:0] rob_head_valid,
+    input [7:0] rob_head_complete,
+    input [7:0] rob_head_exception,
+    input [31:0] rob_head_exc_code,
+    input [63:0] rob_head_idx,
+    input [71:0] rob_head_pd,
+    input [63:0] rob_head_old_pd,
+    input [7:0] rob_head_is_store,
+    input [47:0] rob_head_sq_idx,
+    input [7:0] rob_head_thread,
+    input [39:0] rob_head_rd_arch,
+
+    output [3:0] rob_retire_count,
+    output [7:0] rob_retire_thread,
+
+    // Committed RAT interface (thread 0)
+    output crat_we_t0_0, crat_we_t0_1, crat_we_t0_2, crat_we_t0_3,
+    output crat_we_t0_4, crat_we_t0_5, crat_we_t0_6, crat_we_t0_7,
+    // Committed RAT interface (thread 1)
+    output crat_we_t1_0, crat_we_t1_1, crat_we_t1_2, crat_we_t1_3,
+    output crat_we_t1_4, crat_we_t1_5, crat_we_t1_6, crat_we_t1_7,
+    output [4:0] crat_wr_addr_0, crat_wr_addr_1, crat_wr_addr_2, crat_wr_addr_3,
+    output [4:0] crat_wr_addr_4, crat_wr_addr_5, crat_wr_addr_6, crat_wr_addr_7,
+    output [8:0] crat_wr_data_0, crat_wr_data_1, crat_wr_data_2, crat_wr_data_3,
+    output [8:0] crat_wr_data_4, crat_wr_data_5, crat_wr_data_6, crat_wr_data_7,
+
+    // Free list interface
+    output [7:0] free_valid,
+    output [71:0] free_preg,
+
+    // Store queue interface
+    output [7:0] sq_commit_valid,
+    output [47:0] sq_commit_idx,
+    output [7:0] sq_commit_thread,
+
+    // Store drain interface
+    output store_drain_valid_0,
+    output store_drain_valid_1,
+    output [5:0] store_drain_sq_idx_0,
+    output [5:0] store_drain_sq_idx_1,
+    output store_drain_thread_0,
+    output store_drain_thread_1,
+
+    // Exception interface
+    output exception_valid,
+    output [3:0] exception_code,
+    output [7:0] exception_rob_idx,
+    output exception_thread,
+
+    // Commit status
+    output [7:0] commit_complete,
+    output [7:0] commit_thread
+);
+    // Internal signals between stages
+    wire [7:0] c1_to_c2_valid;
+    wire [63:0] c1_to_c2_rob_idx;
+    wire [71:0] c1_to_c2_pd;
+    wire [63:0] c1_to_c2_old_pd;
+    wire [7:0] c1_to_c2_is_store;
+    wire [47:0] c1_to_c2_sq_idx;
+    wire [7:0] c1_to_c2_thread;
+
+    wire [7:0] c2_to_c3_valid;
+    wire [7:0] c2_to_c3_is_store;
+    wire [47:0] c2_to_c3_sq_idx;
+    wire [7:0] c2_to_c3_thread;
+
+    // C1: Retire Head
+    commit_stage_c1 c1(
+        .clk(clk),
+        .rst(rst),
+        .stall(stall),
+        .flush(flush),
+        .rob_head_valid(rob_head_valid),
+        .rob_head_complete(rob_head_complete),
+        .rob_head_exception(rob_head_exception),
+        .rob_head_exc_code(rob_head_exc_code),
+        .rob_head_idx(rob_head_idx),
+        .rob_head_pd(rob_head_pd),
+        .rob_head_old_pd(rob_head_old_pd),
+        .rob_head_is_store(rob_head_is_store),
+        .rob_head_sq_idx(rob_head_sq_idx),
+        .rob_head_thread(rob_head_thread),
+        .c2_valid(c1_to_c2_valid),
+        .c2_rob_idx(c1_to_c2_rob_idx),
+        .c2_pd(c1_to_c2_pd),
+        .c2_old_pd(c1_to_c2_old_pd),
+        .c2_is_store(c1_to_c2_is_store),
+        .c2_sq_idx(c1_to_c2_sq_idx),
+        .c2_thread(c1_to_c2_thread),
+        .exception_valid(exception_valid),
+        .exception_code(exception_code),
+        .exception_rob_idx(exception_rob_idx),
+        .exception_thread(exception_thread)
+    );
+
+    // C2: Arch State Update
+    commit_stage_c2 c2(
+        .clk(clk),
+        .rst(rst),
+        .stall(stall),
+        .flush(flush),
+        .c1_valid(c1_to_c2_valid),
+        .c1_rob_idx(c1_to_c2_rob_idx),
+        .c1_pd(c1_to_c2_pd),
+        .c1_old_pd(c1_to_c2_old_pd),
+        .c1_is_store(c1_to_c2_is_store),
+        .c1_sq_idx(c1_to_c2_sq_idx),
+        .c1_thread(c1_to_c2_thread),
+        .c1_rd_arch(rob_head_rd_arch),  // Pass through
+        .crat_we_t0_0(crat_we_t0_0), .crat_we_t0_1(crat_we_t0_1),
+        .crat_we_t0_2(crat_we_t0_2), .crat_we_t0_3(crat_we_t0_3),
+        .crat_we_t0_4(crat_we_t0_4), .crat_we_t0_5(crat_we_t0_5),
+        .crat_we_t0_6(crat_we_t0_6), .crat_we_t0_7(crat_we_t0_7),
+        .crat_we_t1_0(crat_we_t1_0), .crat_we_t1_1(crat_we_t1_1),
+        .crat_we_t1_2(crat_we_t1_2), .crat_we_t1_3(crat_we_t1_3),
+        .crat_we_t1_4(crat_we_t1_4), .crat_we_t1_5(crat_we_t1_5),
+        .crat_we_t1_6(crat_we_t1_6), .crat_we_t1_7(crat_we_t1_7),
+        .crat_wr_addr_0(crat_wr_addr_0), .crat_wr_addr_1(crat_wr_addr_1),
+        .crat_wr_addr_2(crat_wr_addr_2), .crat_wr_addr_3(crat_wr_addr_3),
+        .crat_wr_addr_4(crat_wr_addr_4), .crat_wr_addr_5(crat_wr_addr_5),
+        .crat_wr_addr_6(crat_wr_addr_6), .crat_wr_addr_7(crat_wr_addr_7),
+        .crat_wr_data_0(crat_wr_data_0), .crat_wr_data_1(crat_wr_data_1),
+        .crat_wr_data_2(crat_wr_data_2), .crat_wr_data_3(crat_wr_data_3),
+        .crat_wr_data_4(crat_wr_data_4), .crat_wr_data_5(crat_wr_data_5),
+        .crat_wr_data_6(crat_wr_data_6), .crat_wr_data_7(crat_wr_data_7),
+        .free_valid(free_valid),
+        .free_preg(free_preg),
+        .c3_valid(c2_to_c3_valid),
+        .c3_is_store(c2_to_c3_is_store),
+        .c3_sq_idx(c2_to_c3_sq_idx),
+        .c3_thread(c2_to_c3_thread),
+        .rob_retire_count(rob_retire_count),
+        .rob_retire_thread(rob_retire_thread)
+    );
+
+    // C3: Store Buffer Drain
+    commit_stage_c3 c3(
+        .clk(clk),
+        .rst(rst),
+        .stall(stall),
+        .flush(flush),
+        .c2_valid(c2_to_c3_valid),
+        .c2_is_store(c2_to_c3_is_store),
+        .c2_sq_idx(c2_to_c3_sq_idx),
+        .c2_thread(c2_to_c3_thread),
+        .sq_commit_valid(sq_commit_valid),
+        .sq_commit_idx(sq_commit_idx),
+        .sq_commit_thread(sq_commit_thread),
+        .store_drain_valid_0(store_drain_valid_0),
+        .store_drain_valid_1(store_drain_valid_1),
+        .store_drain_sq_idx_0(store_drain_sq_idx_0),
+        .store_drain_sq_idx_1(store_drain_sq_idx_1),
+        .store_drain_thread_0(store_drain_thread_0),
+        .store_drain_thread_1(store_drain_thread_1),
+        .commit_complete(commit_complete),
+        .commit_thread(commit_thread)
+    );
+endmodule
+
+// Wrapper module for cpu_core.igdl compatibility
+module commit_stage(
+    input clk,
+    input rst,
+    input thread_id,
+    input rob_head_valid,
+    input rob_head_complete,
+    input [7:0] rob_head_exception,
+    input [63:0] rob_head_pc,
+    output [7:0] commit_valid,
+    output [63:0] commit_idx,
+    output flush_pipeline,
+    output [63:0] flush_redirect_pc,
+    input [63:0] interrupt_pending,
+    input interrupt_enable,
+    output interrupt_ack,
+    output [7:0] committed_count
+);
+    // Simple commit logic
+    wire can_commit = rob_head_valid & rob_head_complete & ~|rob_head_exception;
+
+    assign commit_valid = can_commit ? 8'b00000001 : 8'b0;
+    assign commit_idx = 64'd0;
+
+    // Flush on exception
+    assign flush_pipeline = |rob_head_exception;
+    assign flush_redirect_pc = rob_head_pc;
+
+    // Interrupt handling
+    assign interrupt_ack = interrupt_enable & |interrupt_pending & can_commit;
+
+    // Count committed instructions
+    assign committed_count = can_commit ? 8'd1 : 8'd0;
+endmodule

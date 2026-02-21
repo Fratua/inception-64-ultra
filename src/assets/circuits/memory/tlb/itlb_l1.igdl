@@ -1,0 +1,192 @@
+// ABOUTME: L1 Instruction TLB per spec Section 5.4.
+// ABOUTME: 64 entries, fully associative, 0-cycle parallel lookup, ~15K gates.
+
+module itlb_l1(
+    input clk,
+    input rst,
+
+    // Lookup interface (combinational - 0 cycle latency)
+    input lookup_valid,
+    input [47:0] lookup_vaddr,  // Virtual address (Sv48)
+    input [15:0] lookup_asid,
+    input supervisor_mode,
+
+    // Lookup result (same cycle)
+    output hit,
+    output [43:0] ppn,          // Physical page number
+    output [1:0] page_size,
+    output perm_exec,           // Execute permission
+    output exception,
+    output [3:0] exc_cause,     // Exception cause code
+
+    // Fill interface (from page walker or STLB)
+    input fill_valid,
+    input [35:0] fill_vpn,
+    input [43:0] fill_ppn,
+    input [15:0] fill_asid,
+    input [1:0] fill_page_size,
+    input fill_global,
+    input fill_read,
+    input fill_write,
+    input fill_exec,
+    input fill_user,
+    input fill_accessed,
+    input fill_dirty,
+
+    // Invalidate interface (SFENCE.VMA)
+    input invalidate_valid,
+    input invalidate_all,       // Invalidate all entries
+    input invalidate_asid_only, // Invalidate by ASID only
+    input [35:0] invalidate_vpn,
+    input [15:0] invalidate_asid,
+
+    // Refill request to next level (STLB or page walker)
+    output miss_valid,
+    output [47:0] miss_vaddr,
+    output [15:0] miss_asid
+);
+    // Entry storage
+    wire [63:0] entry_valid;
+    wire [35:0] entry_vpn[63:0];
+    wire [43:0] entry_ppn[63:0];
+    wire [15:0] entry_asid[63:0];
+    wire [1:0] entry_ps[63:0];
+    wire [63:0] entry_global;
+    wire [63:0] entry_read;
+    wire [63:0] entry_write;
+    wire [63:0] entry_exec;
+    wire [63:0] entry_user;
+    wire [5:0] entry_lru[63:0];
+
+    // Extract VPN from virtual address
+    wire [35:0] va_vpn = lookup_vaddr[47:12];
+
+    // CAM lookup
+    wire cam_hit;
+    wire [5:0] cam_hit_idx;
+
+    tlb_cam_64 cam(
+        .entry_valid(entry_valid),
+        .entry_vpn(entry_vpn),
+        .entry_asid(entry_asid),
+        .entry_page_size(entry_ps),
+        .entry_global(entry_global),
+        .lookup_vpn(va_vpn),
+        .lookup_asid(lookup_asid),
+        .hit(cam_hit),
+        .hit_idx(cam_hit_idx)
+    );
+
+    // Victim selection for replacement
+    wire [5:0] victim_idx;
+    wire has_invalid;
+
+    tlb_lru_victim_64 victim_sel(
+        .entry_valid(entry_valid),
+        .entry_lru(entry_lru),
+        .victim_idx(victim_idx),
+        .has_invalid(has_invalid)
+    );
+
+    // LRU update on hit
+    wire [5:0] updated_lru[63:0];
+    tlb_lru_update_64 lru_update(
+        .accessed_idx(cam_hit_idx),
+        .current_lru(entry_lru),
+        .new_lru(updated_lru)
+    );
+
+    // Permission checking
+    wire hit_exec = entry_exec[cam_hit_idx];
+    wire hit_user = entry_user[cam_hit_idx];
+
+    // Permission fault checks for instruction fetch:
+    // 1. Must have execute permission
+    // 2. If in user mode, must have user bit set
+    // 3. If in supervisor mode with user bit, check SUM in sstatus (simplified: allow)
+    wire exec_fault = ~hit_exec;
+    wire user_fault = ~supervisor_mode & ~hit_user;
+    wire priv_fault = 1'b0;  // Simplified
+
+    wire perm_fault = exec_fault | user_fault | priv_fault;
+
+    // PPN composition for huge pages
+    wire [43:0] composed_ppn;
+    ppn_compose ppn_comp(
+        .entry_ppn(entry_ppn[cam_hit_idx]),
+        .va_vpn(va_vpn),
+        .page_size(entry_ps[cam_hit_idx]),
+        .final_ppn(composed_ppn)
+    );
+
+    // Outputs
+    assign hit = lookup_valid & cam_hit & ~perm_fault;
+    assign ppn = composed_ppn;
+    assign page_size = entry_ps[cam_hit_idx];
+    assign perm_exec = hit_exec;
+    assign exception = lookup_valid & (cam_hit & perm_fault);
+    assign exc_cause = exec_fault ? 4'd12 :  // Instruction page fault
+                      user_fault ? 4'd12 :   // Also instruction page fault
+                      4'd0;
+
+    // Miss handling
+    assign miss_valid = lookup_valid & ~cam_hit;
+    assign miss_vaddr = lookup_vaddr;
+    assign miss_asid = lookup_asid;
+
+    // Invalidation logic per entry
+    wire [63:0] do_invalidate;
+    generate for (i = 0; i < 64; i = i + 1) begin
+        wire vpn_match = (entry_vpn[i] == invalidate_vpn);
+        wire asid_match = entry_global[i] | (entry_asid[i] == invalidate_asid);
+
+        assign do_invalidate[i] = invalidate_valid & (
+            invalidate_all |
+            (invalidate_asid_only & asid_match) |
+            (~invalidate_asid_only & vpn_match & asid_match)
+        );
+    end endgenerate
+
+    // Entry instantiation
+    generate for (i = 0; i < 64; i = i + 1) begin
+        wire entry_fill = fill_valid & (victim_idx == i);
+        wire entry_invalidate = do_invalidate[i];
+        wire lru_upd = lookup_valid & cam_hit & (cam_hit_idx == i);
+
+        tlb_entry entry(
+            .clk(clk),
+            .rst(rst),
+            .valid(entry_valid[i]),
+            .vpn(entry_vpn[i]),
+            .ppn(entry_ppn[i]),
+            .asid(entry_asid[i]),
+            .page_size(entry_ps[i]),
+            .global_bit(entry_global[i]),
+            .perm_read(entry_read[i]),
+            .perm_write(entry_write[i]),
+            .perm_exec(entry_exec[i]),
+            .perm_user(entry_user[i]),
+            .accessed(),
+            .dirty(),
+            .lru(entry_lru[i]),
+            .write_en(entry_fill),
+            .write_vpn(fill_vpn),
+            .write_ppn(fill_ppn),
+            .write_asid(fill_asid),
+            .write_page_size(fill_page_size),
+            .write_global(fill_global),
+            .write_read(fill_read),
+            .write_write(fill_write),
+            .write_exec(fill_exec),
+            .write_user(fill_user),
+            .write_accessed(fill_accessed),
+            .write_dirty(fill_dirty),
+            .write_lru(6'd63),  // New entries are MRU
+            .lru_update_en(lru_upd),
+            .lru_new(updated_lru[i]),
+            .set_accessed(1'b0),
+            .set_dirty(1'b0),
+            .invalidate(entry_invalidate)
+        );
+    end endgenerate
+endmodule

@@ -1,0 +1,292 @@
+// ABOUTME: Simple ALU for basic integer operations per spec Section 4.4.
+// ABOUTME: Add, sub, logic, shift, compare - 1 cycle latency, ~15K gates per unit.
+
+// 64-bit 2-input MUX
+module mux2_64(
+    input [63:0] a,
+    input [63:0] b,
+    input sel,
+    output [63:0] out
+);
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        assign out[bit] = sel ? b[bit] : a[bit];
+    end endgenerate
+endmodule
+
+// 64-bit 4-input MUX
+module mux4_64(
+    input [63:0] a,
+    input [63:0] b,
+    input [63:0] c,
+    input [63:0] d,
+    input [1:0] sel,
+    output [63:0] out
+);
+    wire [63:0] ab, cd;
+    mux2_64 m0(.a(a), .b(b), .sel(sel[0]), .out(ab));
+    mux2_64 m1(.a(c), .b(d), .sel(sel[0]), .out(cd));
+    mux2_64 m2(.a(ab), .b(cd), .sel(sel[1]), .out(out));
+endmodule
+
+// 64-bit barrel shifter (left/right, logical/arithmetic)
+module barrel_shifter_64(
+    input [63:0] in,
+    input [5:0] shamt,       // Shift amount (0-63)
+    input right,              // 0 = left shift, 1 = right shift
+    input arithmetic,         // For right shift: 0 = logical, 1 = arithmetic
+    output [63:0] out
+);
+    // 6 stages of 2-input MUXes for each power of 2
+
+    // Stage 0: shift by 0 or 1
+    wire [63:0] s0;
+    wire fill_bit = arithmetic & in[63];
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire left_val = (bit == 0) ? 1'b0 : in[bit - 1];
+        wire right_val = (bit == 63) ? fill_bit : in[bit + 1];
+        wire shift_val = right ? right_val : left_val;
+        assign s0[bit] = shamt[0] ? shift_val : in[bit];
+    end endgenerate
+
+    // Stage 1: shift by 0 or 2
+    wire [63:0] s1;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire [63:0] prev = s0;
+        wire left_val = (bit < 2) ? 1'b0 : prev[bit - 2];
+        wire right_val = (bit >= 62) ? fill_bit : prev[bit + 2];
+        wire shift_val = right ? right_val : left_val;
+        assign s1[bit] = shamt[1] ? shift_val : prev[bit];
+    end endgenerate
+
+    // Stage 2: shift by 0 or 4
+    wire [63:0] s2;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire [63:0] prev = s1;
+        wire left_val = (bit < 4) ? 1'b0 : prev[bit - 4];
+        wire right_val = (bit >= 60) ? fill_bit : prev[bit + 4];
+        wire shift_val = right ? right_val : left_val;
+        assign s2[bit] = shamt[2] ? shift_val : prev[bit];
+    end endgenerate
+
+    // Stage 3: shift by 0 or 8
+    wire [63:0] s3;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire [63:0] prev = s2;
+        wire left_val = (bit < 8) ? 1'b0 : prev[bit - 8];
+        wire right_val = (bit >= 56) ? fill_bit : prev[bit + 8];
+        wire shift_val = right ? right_val : left_val;
+        assign s3[bit] = shamt[3] ? shift_val : prev[bit];
+    end endgenerate
+
+    // Stage 4: shift by 0 or 16
+    wire [63:0] s4;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire [63:0] prev = s3;
+        wire left_val = (bit < 16) ? 1'b0 : prev[bit - 16];
+        wire right_val = (bit >= 48) ? fill_bit : prev[bit + 16];
+        wire shift_val = right ? right_val : left_val;
+        assign s4[bit] = shamt[4] ? shift_val : prev[bit];
+    end endgenerate
+
+    // Stage 5: shift by 0 or 32
+    wire [63:0] s5;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire [63:0] prev = s4;
+        wire left_val = (bit < 32) ? 1'b0 : prev[bit - 32];
+        wire right_val = (bit >= 32) ? fill_bit : prev[bit + 32];
+        wire shift_val = right ? right_val : left_val;
+        assign s5[bit] = shamt[5] ? shift_val : prev[bit];
+    end endgenerate
+
+    assign out = s5;
+endmodule
+
+// 64-bit comparator
+module comparator_64(
+    input [63:0] a,
+    input [63:0] b,
+    input is_signed,
+    output eq,           // a == b
+    output lt,           // a < b (signed or unsigned)
+    output ltu           // a < b (unsigned)
+);
+    // Equality: XOR all bits and NOR
+    wire [63:0] xor_bits = a ^ b;
+    assign eq = ~(|xor_bits);
+
+    // Unsigned comparison
+    wire [63:0] diff = a - b;
+    assign ltu = diff[63];  // Borrow bit indicates a < b
+
+    // Signed comparison
+    // Different signs: negative is less
+    // Same signs: use unsigned comparison
+    wire sign_a = a[63];
+    wire sign_b = b[63];
+    wire diff_signs = sign_a ^ sign_b;
+    assign lt = diff_signs ? sign_a : ltu;
+endmodule
+
+// Simple ALU operations
+// Opcode encoding:
+// 0000 = ADD
+// 0001 = SUB
+// 0010 = AND
+// 0011 = OR
+// 0100 = XOR
+// 0101 = SLL (shift left logical)
+// 0110 = SRL (shift right logical)
+// 0111 = SRA (shift right arithmetic)
+// 1000 = SLT (set less than)
+// 1001 = SLTU (set less than unsigned)
+// 1010 = LUI (load upper immediate - just pass B)
+// 1011 = AUIPC (add upper immediate to PC - handled by adder)
+module simple_alu(
+    input clk,
+    input rst,
+
+    // Operand inputs
+    input [63:0] rs1,
+    input [63:0] rs2,
+    input [63:0] imm,             // Sign-extended immediate
+
+    // Control
+    input [3:0] opcode,
+    input use_imm,                // Use immediate instead of rs2
+    input is_word,                // 32-bit operation (W instructions)
+
+    // Output
+    output [63:0] result,
+    output valid
+);
+    // Select second operand
+    wire [63:0] operand_b = use_imm ? imm : rs2;
+
+    // For word operations, sign-extend 32-bit result
+    wire [31:0] rs1_w = rs1[31:0];
+    wire [31:0] opb_w = operand_b[31:0];
+
+    // Adder
+    wire [63:0] sum = rs1 + operand_b;
+    wire [63:0] diff = rs1 - operand_b;
+    wire [31:0] sum_w = rs1_w + opb_w;
+    wire [31:0] diff_w = rs1_w - opb_w;
+
+    // Logic operations
+    wire [63:0] and_result = rs1 & operand_b;
+    wire [63:0] or_result = rs1 | operand_b;
+    wire [63:0] xor_result = rs1 ^ operand_b;
+
+    // Shifter
+    wire [5:0] shamt = is_word ? {1'b0, operand_b[4:0]} : operand_b[5:0];
+    wire [63:0] shift_in = is_word ? {32'b0, rs1_w} : rs1;
+
+    wire [63:0] sll_result, srl_result, sra_result;
+
+    barrel_shifter_64 shifter_sll(
+        .in(shift_in),
+        .shamt(shamt),
+        .right(1'b0),
+        .arithmetic(1'b0),
+        .out(sll_result)
+    );
+
+    barrel_shifter_64 shifter_srl(
+        .in(shift_in),
+        .shamt(shamt),
+        .right(1'b1),
+        .arithmetic(1'b0),
+        .out(srl_result)
+    );
+
+    barrel_shifter_64 shifter_sra(
+        .in(is_word ? {{32{rs1[31]}}, rs1_w} : rs1),
+        .shamt(shamt),
+        .right(1'b1),
+        .arithmetic(1'b1),
+        .out(sra_result)
+    );
+
+    // Comparator
+    wire eq, lt, ltu;
+    comparator_64 comp(
+        .a(rs1),
+        .b(operand_b),
+        .is_signed(1'b1),
+        .eq(eq),
+        .lt(lt),
+        .ltu(ltu)
+    );
+
+    // SLT results
+    wire [63:0] slt_result = {63'b0, lt};
+    wire [63:0] sltu_result = {63'b0, ltu};
+
+    // Result MUX
+    wire [63:0] result_64 =
+        (opcode == 4'b0000) ? sum :
+        (opcode == 4'b0001) ? diff :
+        (opcode == 4'b0010) ? and_result :
+        (opcode == 4'b0011) ? or_result :
+        (opcode == 4'b0100) ? xor_result :
+        (opcode == 4'b0101) ? sll_result :
+        (opcode == 4'b0110) ? srl_result :
+        (opcode == 4'b0111) ? sra_result :
+        (opcode == 4'b1000) ? slt_result :
+        (opcode == 4'b1001) ? sltu_result :
+        (opcode == 4'b1010) ? operand_b :  // LUI
+        (opcode == 4'b1011) ? sum :         // AUIPC
+        64'b0;
+
+    // Word operation sign extension
+    wire [63:0] result_w = {{32{result_64[31]}}, result_64[31:0]};
+
+    assign result = is_word ? result_w : result_64;
+    assign valid = 1'b1;  // Simple ALU always completes in 1 cycle
+endmodule
+
+// Simple ALU wrapper with pipeline register (for timing)
+module simple_alu_unit(
+    input clk,
+    input rst,
+
+    // Micro-op interface
+    input [63:0] rs1_val,
+    input [63:0] rs2_val,
+    input [63:0] imm_val,
+    input [3:0] opcode,
+    input use_imm,
+    input is_word,
+    input valid_in,
+    input [7:0] rob_index,
+    input [8:0] dest_phys_reg,
+
+    // Output
+    output [63:0] result,
+    output valid_out,
+    output [7:0] rob_index_out,
+    output [8:0] dest_phys_reg_out
+);
+    // Instantiate ALU
+    wire [63:0] alu_result;
+    wire alu_valid;
+
+    simple_alu alu(
+        .clk(clk),
+        .rst(rst),
+        .rs1(rs1_val),
+        .rs2(rs2_val),
+        .imm(imm_val),
+        .opcode(opcode),
+        .use_imm(use_imm),
+        .is_word(is_word),
+        .result(alu_result),
+        .valid(alu_valid)
+    );
+
+    // Output assignments (1-cycle latency)
+    assign result = alu_result;
+    assign valid_out = valid_in & alu_valid;
+    assign rob_index_out = rob_index;
+    assign dest_phys_reg_out = dest_phys_reg;
+endmodule

@@ -1,0 +1,199 @@
+// ABOUTME: Vector Physical Register File per spec Section 3.2.2.
+// ABOUTME: 128 × 256-bit registers, 3 read ports, 1 write port, ~520K gates.
+
+// 256-bit register (VLEN=256)
+module register_256(
+    input [255:0] d,
+    input clk,
+    input we,
+    output [255:0] q
+);
+    // Four 64-bit sub-registers (for 4-lane SIMD)
+    generate for (lane = 0; lane < 4; lane = lane + 1) begin
+        register_64 lane_reg(
+            .d(d[lane*64 + 63 : lane*64]),
+            .clk(clk),
+            .we(we),
+            .q(q[lane*64 + 63 : lane*64])
+        );
+    end endgenerate
+endmodule
+
+// 256-bit vector register with 3 read ports (for vector FMA operations)
+module vector_register_256_3r1w(
+    input [255:0] d,
+    input clk,
+    input we,
+    input re0, re1, re2,
+    output [255:0] q0, q1, q2
+);
+    wire [255:0] stored;
+
+    // Storage
+    register_256 storage(
+        .d(d),
+        .clk(clk),
+        .we(we),
+        .q(stored)
+    );
+
+    // Gated read outputs
+    generate for (i = 0; i < 256; i = i + 1) begin
+        assign q0[i] = stored[i] & re0;
+        assign q1[i] = stored[i] & re1;
+        assign q2[i] = stored[i] & re2;
+    end endgenerate
+endmodule
+
+// 7-to-128 decoder for vector PRF addressing
+module decoder_7to128(input [6:0] sel, input en, output [127:0] out);
+    // 4 groups of 32
+    generate for (grp = 0; grp < 4; grp = grp + 1) begin
+        wire grp_en = en & (sel[6:5] == grp);
+        decoder_5to32 dec(
+            .sel(sel[4:0]),
+            .en(grp_en),
+            .out(out[grp*32 + 31 : grp*32])
+        );
+    end endgenerate
+endmodule
+
+// Vector Physical Register File
+// - 128 physical registers (for out-of-order vector execution)
+// - 256-bit data width (VLEN=256)
+// - 3 read ports (for vd, vs1, vs2/vm)
+// - 1 write port
+// - 7-bit address for 128 registers
+module vector_prf(
+    input clk,
+    input rst,
+
+    // Write port (256-bit)
+    input [6:0] waddr,
+    input [255:0] wdata,
+    input we,
+
+    // Read port 0 (vs1)
+    input [6:0] raddr0,
+    output [255:0] rdata0,
+    input re0,
+
+    // Read port 1 (vs2)
+    input [6:0] raddr1,
+    output [255:0] rdata1,
+    input re1,
+
+    // Read port 2 (vd for accumulate, or vm for masking)
+    input [6:0] raddr2,
+    output [255:0] rdata2,
+    input re2
+);
+    // Address decoders
+    wire [127:0] write_sel;
+    wire [127:0] read0_sel;
+    wire [127:0] read1_sel;
+    wire [127:0] read2_sel;
+
+    decoder_7to128 write_decoder(.sel(waddr), .en(we), .out(write_sel));
+    decoder_7to128 read0_decoder(.sel(raddr0), .en(re0), .out(read0_sel));
+    decoder_7to128 read1_decoder(.sel(raddr1), .en(re1), .out(read1_sel));
+    decoder_7to128 read2_decoder(.sel(raddr2), .en(re2), .out(read2_sel));
+
+    // Register array
+    wire [255:0] reg_out0[127:0];
+    wire [255:0] reg_out1[127:0];
+    wire [255:0] reg_out2[127:0];
+
+    generate for (i = 0; i < 128; i = i + 1) begin
+        vector_register_256_3r1w reg_inst(
+            .d(wdata),
+            .clk(clk),
+            .we(write_sel[i]),
+            .re0(read0_sel[i]),
+            .re1(read1_sel[i]),
+            .re2(read2_sel[i]),
+            .q0(reg_out0[i]),
+            .q1(reg_out1[i]),
+            .q2(reg_out2[i])
+        );
+    end endgenerate
+
+    // OR reduction for 256-bit outputs
+    generate for (bit = 0; bit < 256; bit = bit + 1) begin
+        wire [127:0] p0, p1, p2;
+        generate for (r = 0; r < 128; r = r + 1) begin
+            assign p0[r] = reg_out0[r][bit];
+            assign p1[r] = reg_out1[r][bit];
+            assign p2[r] = reg_out2[r][bit];
+        end endgenerate
+        assign rdata0[bit] = |p0;
+        assign rdata1[bit] = |p1;
+        assign rdata2[bit] = |p2;
+    end endgenerate
+endmodule
+
+// Architectural Vector Register File (v0-v31)
+// VLEN = 256 bits per register
+// 4 lanes × 64 bits = 256 bits
+module arch_vector_regfile(
+    input clk,
+    input rst,
+
+    // Write port
+    input [4:0] waddr,
+    input [255:0] wdata,
+    input we,
+
+    // Read ports
+    input [4:0] raddr0,
+    output [255:0] rdata0,
+
+    input [4:0] raddr1,
+    output [255:0] rdata1,
+
+    input [4:0] raddr2,
+    output [255:0] rdata2
+);
+    // Address decoders
+    wire [31:0] write_sel;
+    wire [31:0] read0_sel;
+    wire [31:0] read1_sel;
+    wire [31:0] read2_sel;
+
+    decoder_5to32 write_decoder(.sel(waddr), .en(we), .out(write_sel));
+    decoder_5to32 read0_decoder(.sel(raddr0), .en(1'b1), .out(read0_sel));
+    decoder_5to32 read1_decoder(.sel(raddr1), .en(1'b1), .out(read1_sel));
+    decoder_5to32 read2_decoder(.sel(raddr2), .en(1'b1), .out(read2_sel));
+
+    // 32 vector registers
+    wire [255:0] reg_out0[31:0];
+    wire [255:0] reg_out1[31:0];
+    wire [255:0] reg_out2[31:0];
+
+    generate for (i = 0; i < 32; i = i + 1) begin
+        vector_register_256_3r1w reg_inst(
+            .d(wdata),
+            .clk(clk),
+            .we(write_sel[i]),
+            .re0(read0_sel[i]),
+            .re1(read1_sel[i]),
+            .re2(read2_sel[i]),
+            .q0(reg_out0[i]),
+            .q1(reg_out1[i]),
+            .q2(reg_out2[i])
+        );
+    end endgenerate
+
+    // OR reduction
+    generate for (bit = 0; bit < 256; bit = bit + 1) begin
+        wire [31:0] p0, p1, p2;
+        generate for (r = 0; r < 32; r = r + 1) begin
+            assign p0[r] = reg_out0[r][bit];
+            assign p1[r] = reg_out1[r][bit];
+            assign p2[r] = reg_out2[r][bit];
+        end endgenerate
+        assign rdata0[bit] = |p0;
+        assign rdata1[bit] = |p1;
+        assign rdata2[bit] = |p2;
+    end endgenerate
+endmodule

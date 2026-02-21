@@ -1,0 +1,369 @@
+// ABOUTME: L3 Cache inclusion directory and back-invalidation logic per spec Section 5.3.
+// ABOUTME: Maintains inclusion property with L1/L2, generates back-invalidations, ~40K gates.
+
+// Back-invalidation request entry
+module l3_backinv_entry(
+    input clk,
+    input rst,
+
+    output valid,
+    output [63:0] addr,
+    output [1:0] target,  // 00=L1I, 01=L1D, 10=L2, 11=both L1+L2
+    output pending,
+    output ack_l1i,
+    output ack_l1d,
+    output ack_l2,
+
+    input allocate,
+    input [63:0] alloc_addr,
+    input [1:0] alloc_target,
+
+    input l1i_ack,
+    input l1d_ack,
+    input l2_ack,
+
+    input deallocate
+);
+    wire valid_reg;
+    wire next_valid = deallocate ? 1'b0 : (allocate | valid_reg);
+    dff v_ff(.d(next_valid), .clk(clk), .q(valid_reg), .qn());
+    assign valid = valid_reg;
+
+    wire [63:0] addr_reg;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d = allocate ? alloc_addr[bit] : addr_reg[bit];
+        dff a_ff(.d(d), .clk(clk), .q(addr_reg[bit]), .qn());
+    end endgenerate
+    assign addr = addr_reg;
+
+    wire [1:0] target_reg;
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        wire d = allocate ? alloc_target[bit] : target_reg[bit];
+        dff t_ff(.d(d), .clk(clk), .q(target_reg[bit]), .qn());
+    end endgenerate
+    assign target = target_reg;
+
+    // ACK tracking
+    wire ack_l1i_reg;
+    wire next_ack_l1i = deallocate ? 1'b0 : (l1i_ack | ack_l1i_reg);
+    dff ai_ff(.d(next_ack_l1i), .clk(clk), .q(ack_l1i_reg), .qn());
+    assign ack_l1i = ack_l1i_reg;
+
+    wire ack_l1d_reg;
+    wire next_ack_l1d = deallocate ? 1'b0 : (l1d_ack | ack_l1d_reg);
+    dff ad_ff(.d(next_ack_l1d), .clk(clk), .q(ack_l1d_reg), .qn());
+    assign ack_l1d = ack_l1d_reg;
+
+    wire ack_l2_reg;
+    wire next_ack_l2 = deallocate ? 1'b0 : (l2_ack | ack_l2_reg);
+    dff a2_ff(.d(next_ack_l2), .clk(clk), .q(ack_l2_reg), .qn());
+    assign ack_l2 = ack_l2_reg;
+
+    // Determine if all required acks received
+    wire need_l1i = (target_reg == 2'b00) | (target_reg == 2'b11);
+    wire need_l1d = (target_reg == 2'b01) | (target_reg == 2'b11);
+    wire need_l2 = (target_reg == 2'b10) | (target_reg == 2'b11);
+
+    wire got_all = (~need_l1i | ack_l1i_reg) &
+                   (~need_l1d | ack_l1d_reg) &
+                   (~need_l2 | ack_l2_reg);
+
+    assign pending = valid_reg & ~got_all;
+endmodule
+
+// Back-invalidation queue (8 entries)
+module l3_backinv_queue(
+    input clk,
+    input rst,
+
+    // Allocation interface
+    input alloc_valid,
+    input [63:0] alloc_addr,
+    input [1:0] alloc_target,
+    output alloc_accepted,
+    output queue_full,
+
+    // L1I invalidation interface
+    output l1i_inv_valid,
+    output [63:0] l1i_inv_addr,
+    input l1i_inv_ack,
+
+    // L1D invalidation interface
+    output l1d_inv_valid,
+    output [63:0] l1d_inv_addr,
+    input l1d_inv_ack,
+
+    // L2 invalidation interface
+    output l2_inv_valid,
+    output [63:0] l2_inv_addr,
+    input l2_inv_ack,
+
+    // Completion
+    output inv_complete,
+    output [63:0] inv_complete_addr
+);
+    wire [7:0] valid_bits;
+    wire [63:0] addrs[7:0];
+    wire [1:0] targets[7:0];
+    wire [7:0] pending_bits;
+    wire [7:0] ack_l1i_bits;
+    wire [7:0] ack_l1d_bits;
+    wire [7:0] ack_l2_bits;
+
+    // Find free entry
+    wire has_free = ~(&valid_bits);
+    wire [2:0] free_idx = ~valid_bits[0] ? 3'd0 : ~valid_bits[1] ? 3'd1 :
+                         ~valid_bits[2] ? 3'd2 : ~valid_bits[3] ? 3'd3 :
+                         ~valid_bits[4] ? 3'd4 : ~valid_bits[5] ? 3'd5 :
+                         ~valid_bits[6] ? 3'd6 : 3'd7;
+
+    // Find oldest pending entry for each target
+    wire [7:0] need_l1i_mask;
+    wire [7:0] need_l1d_mask;
+    wire [7:0] need_l2_mask;
+
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign need_l1i_mask[i] = valid_bits[i] & ~ack_l1i_bits[i] &
+                                 ((targets[i] == 2'b00) | (targets[i] == 2'b11));
+        assign need_l1d_mask[i] = valid_bits[i] & ~ack_l1d_bits[i] &
+                                 ((targets[i] == 2'b01) | (targets[i] == 2'b11));
+        assign need_l2_mask[i] = valid_bits[i] & ~ack_l2_bits[i] &
+                                ((targets[i] == 2'b10) | (targets[i] == 2'b11));
+    end endgenerate
+
+    wire [2:0] l1i_idx = need_l1i_mask[0] ? 3'd0 : need_l1i_mask[1] ? 3'd1 :
+                        need_l1i_mask[2] ? 3'd2 : need_l1i_mask[3] ? 3'd3 :
+                        need_l1i_mask[4] ? 3'd4 : need_l1i_mask[5] ? 3'd5 :
+                        need_l1i_mask[6] ? 3'd6 : 3'd7;
+
+    wire [2:0] l1d_idx = need_l1d_mask[0] ? 3'd0 : need_l1d_mask[1] ? 3'd1 :
+                        need_l1d_mask[2] ? 3'd2 : need_l1d_mask[3] ? 3'd3 :
+                        need_l1d_mask[4] ? 3'd4 : need_l1d_mask[5] ? 3'd5 :
+                        need_l1d_mask[6] ? 3'd6 : 3'd7;
+
+    wire [2:0] l2_idx = need_l2_mask[0] ? 3'd0 : need_l2_mask[1] ? 3'd1 :
+                       need_l2_mask[2] ? 3'd2 : need_l2_mask[3] ? 3'd3 :
+                       need_l2_mask[4] ? 3'd4 : need_l2_mask[5] ? 3'd5 :
+                       need_l2_mask[6] ? 3'd6 : 3'd7;
+
+    // Find completed entry (valid but not pending)
+    wire [7:0] complete_mask;
+    generate for (i = 0; i < 8; i = i + 1) begin
+        assign complete_mask[i] = valid_bits[i] & ~pending_bits[i];
+    end endgenerate
+
+    wire has_complete = |complete_mask;
+    wire [2:0] complete_idx = complete_mask[0] ? 3'd0 : complete_mask[1] ? 3'd1 :
+                             complete_mask[2] ? 3'd2 : complete_mask[3] ? 3'd3 :
+                             complete_mask[4] ? 3'd4 : complete_mask[5] ? 3'd5 :
+                             complete_mask[6] ? 3'd6 : 3'd7;
+
+    wire do_allocate = alloc_valid & has_free;
+    assign alloc_accepted = do_allocate;
+    assign queue_full = ~has_free;
+
+    // Entry instantiation
+    generate for (i = 0; i < 8; i = i + 1) begin
+        wire entry_alloc = do_allocate & (free_idx == i);
+        wire entry_l1i_ack = l1i_inv_ack & (l1i_idx == i);
+        wire entry_l1d_ack = l1d_inv_ack & (l1d_idx == i);
+        wire entry_l2_ack = l2_inv_ack & (l2_idx == i);
+        wire entry_dealloc = has_complete & (complete_idx == i);
+
+        l3_backinv_entry entry(
+            .clk(clk),
+            .rst(rst),
+            .valid(valid_bits[i]),
+            .addr(addrs[i]),
+            .target(targets[i]),
+            .pending(pending_bits[i]),
+            .ack_l1i(ack_l1i_bits[i]),
+            .ack_l1d(ack_l1d_bits[i]),
+            .ack_l2(ack_l2_bits[i]),
+            .allocate(entry_alloc),
+            .alloc_addr(alloc_addr),
+            .alloc_target(alloc_target),
+            .l1i_ack(entry_l1i_ack),
+            .l1d_ack(entry_l1d_ack),
+            .l2_ack(entry_l2_ack),
+            .deallocate(entry_dealloc)
+        );
+    end endgenerate
+
+    // Output invalidation requests
+    assign l1i_inv_valid = |need_l1i_mask;
+    assign l1i_inv_addr = addrs[l1i_idx];
+
+    assign l1d_inv_valid = |need_l1d_mask;
+    assign l1d_inv_addr = addrs[l1d_idx];
+
+    assign l2_inv_valid = |need_l2_mask;
+    assign l2_inv_addr = addrs[l2_idx];
+
+    // Completion output
+    assign inv_complete = has_complete;
+    assign inv_complete_addr = addrs[complete_idx];
+endmodule
+
+// Inclusion directory (tracks which L1/L2 lines are present in L3)
+module l3_inclusion_dir(
+    input clk,
+    input rst,
+
+    // L3 fill notification (line entering L3)
+    input fill_valid,
+    input [63:0] fill_addr,
+    input [1:0] fill_source,  // Which cache it came from
+
+    // L3 eviction notification (line leaving L3)
+    input evict_valid,
+    input [63:0] evict_addr,
+
+    // Back-invalidation output
+    output backinv_valid,
+    output [63:0] backinv_addr,
+    output [1:0] backinv_target,  // Which caches to invalidate
+    input backinv_accepted
+);
+    // Simple implementation: on L3 eviction, always invalidate L1I, L1D, and L2
+    // A more sophisticated implementation would track presence bits per line
+
+    // Buffer eviction for back-invalidation
+    wire pending_reg;
+    wire [63:0] pending_addr;
+    wire [1:0] pending_target;
+
+    wire next_pending = backinv_accepted ? 1'b0 :
+                       evict_valid ? 1'b1 :
+                       pending_reg;
+    dff p_ff(.d(next_pending), .clk(clk), .q(pending_reg), .qn());
+
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d = evict_valid ? evict_addr[bit] : pending_addr[bit];
+        dff a_ff(.d(d), .clk(clk), .q(pending_addr[bit]), .qn());
+    end endgenerate
+
+    // Always invalidate all caches (conservative but correct)
+    assign backinv_valid = pending_reg;
+    assign backinv_addr = pending_addr;
+    assign backinv_target = 2'b11;  // Both L1 and L2
+endmodule
+
+// Complete L3 inclusion controller
+module l3_inclusion(
+    input clk,
+    input rst,
+
+    // L3 fill notification
+    input fill_valid,
+    input [63:0] fill_addr,
+    input [1:0] fill_source,
+
+    // L3 eviction notification
+    input evict_valid,
+    input [63:0] evict_addr,
+
+    // L1I invalidation interface
+    output l1i_inv_valid,
+    output [63:0] l1i_inv_addr,
+    input l1i_inv_ack,
+
+    // L1D invalidation interface
+    output l1d_inv_valid,
+    output [63:0] l1d_inv_addr,
+    input l1d_inv_ack,
+
+    // L2 invalidation interface
+    output l2_inv_valid,
+    output [63:0] l2_inv_addr,
+    input l2_inv_ack,
+
+    // Dirty data writeback from L1/L2 (collected before completing invalidation)
+    input wb_valid,
+    input [63:0] wb_addr,
+    input [511:0] wb_data,
+    output wb_ready,
+
+    // Eviction complete (safe to evict L3 line)
+    output evict_complete,
+    output [63:0] evict_complete_addr,
+    output evict_has_wb,
+    output [511:0] evict_wb_data,
+
+    // Status
+    output busy
+);
+    // Inclusion directory
+    wire dir_backinv_valid;
+    wire [63:0] dir_backinv_addr;
+    wire [1:0] dir_backinv_target;
+    wire dir_backinv_accepted;
+
+    l3_inclusion_dir dir(
+        .clk(clk),
+        .rst(rst),
+        .fill_valid(fill_valid),
+        .fill_addr(fill_addr),
+        .fill_source(fill_source),
+        .evict_valid(evict_valid),
+        .evict_addr(evict_addr),
+        .backinv_valid(dir_backinv_valid),
+        .backinv_addr(dir_backinv_addr),
+        .backinv_target(dir_backinv_target),
+        .backinv_accepted(dir_backinv_accepted)
+    );
+
+    // Back-invalidation queue
+    wire queue_full;
+    wire inv_complete;
+    wire [63:0] inv_complete_addr;
+
+    l3_backinv_queue queue(
+        .clk(clk),
+        .rst(rst),
+        .alloc_valid(dir_backinv_valid),
+        .alloc_addr(dir_backinv_addr),
+        .alloc_target(dir_backinv_target),
+        .alloc_accepted(dir_backinv_accepted),
+        .queue_full(queue_full),
+        .l1i_inv_valid(l1i_inv_valid),
+        .l1i_inv_addr(l1i_inv_addr),
+        .l1i_inv_ack(l1i_inv_ack),
+        .l1d_inv_valid(l1d_inv_valid),
+        .l1d_inv_addr(l1d_inv_addr),
+        .l1d_inv_ack(l1d_inv_ack),
+        .l2_inv_valid(l2_inv_valid),
+        .l2_inv_addr(l2_inv_addr),
+        .l2_inv_ack(l2_inv_ack),
+        .inv_complete(inv_complete),
+        .inv_complete_addr(inv_complete_addr)
+    );
+
+    // Writeback buffer (holds dirty data from L1/L2 during back-invalidation)
+    wire wb_buf_valid;
+    wire [63:0] wb_buf_addr;
+    wire [511:0] wb_buf_data;
+
+    wire next_wb_valid = evict_complete ? 1'b0 : (wb_valid | wb_buf_valid);
+    dff wv_ff(.d(next_wb_valid), .clk(clk), .q(wb_buf_valid), .qn());
+
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d = wb_valid ? wb_addr[bit] : wb_buf_addr[bit];
+        dff wa_ff(.d(d), .clk(clk), .q(wb_buf_addr[bit]), .qn());
+    end endgenerate
+
+    generate for (bit = 0; bit < 512; bit = bit + 1) begin
+        wire d = wb_valid ? wb_data[bit] : wb_buf_data[bit];
+        dff wd_ff(.d(d), .clk(clk), .q(wb_buf_data[bit]), .qn());
+    end endgenerate
+
+    assign wb_ready = ~wb_buf_valid;
+
+    // Eviction complete when back-invalidation done
+    assign evict_complete = inv_complete;
+    assign evict_complete_addr = inv_complete_addr;
+    assign evict_has_wb = wb_buf_valid & (wb_buf_addr[63:6] == inv_complete_addr[63:6]);
+    assign evict_wb_data = wb_buf_data;
+
+    assign busy = dir_backinv_valid | queue_full;
+endmodule

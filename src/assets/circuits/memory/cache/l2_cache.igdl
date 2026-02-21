@@ -1,0 +1,460 @@
+// ABOUTME: L2 Unified Cache per spec Section 5.3.
+// ABOUTME: 512 KB, 16-way set-associative, 12-cycle hit latency, ~480K gates total.
+
+// L2 cache control FSM states
+module l2_fsm_state(
+    input clk,
+    input rst,
+    output [2:0] state,  // 000=Idle, 001=TagLookup, 010=DataRead, 011=Miss, 100=Fill, 101=Writeback
+    input next_idle,
+    input next_tag_lookup,
+    input next_data_read,
+    input next_miss,
+    input next_fill,
+    input next_writeback
+);
+    wire [2:0] state_reg;
+    wire [2:0] next_state = next_idle ? 3'b000 :
+                           next_tag_lookup ? 3'b001 :
+                           next_data_read ? 3'b010 :
+                           next_miss ? 3'b011 :
+                           next_fill ? 3'b100 :
+                           next_writeback ? 3'b101 :
+                           state_reg;
+
+    generate for (bit = 0; bit < 3; bit = bit + 1) begin
+        dff state_ff(.d(next_state[bit]), .clk(clk), .q(state_reg[bit]), .qn());
+    end endgenerate
+
+    assign state = state_reg;
+endmodule
+
+// L2 hit latency counter (12 cycles)
+module l2_latency_counter(
+    input clk,
+    input rst,
+    input start,
+    input [3:0] latency,  // Configurable latency
+    output done,
+    output [3:0] count
+);
+    wire [3:0] count_reg;
+    wire counting = |count_reg;
+    wire [3:0] next_count = start ? latency :
+                           counting ? (count_reg - 4'd1) :
+                           4'd0;
+
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        dff cnt_ff(.d(next_count[bit]), .clk(clk), .q(count_reg[bit]), .qn());
+    end endgenerate
+
+    assign count = count_reg;
+    assign done = counting & (count_reg == 4'd1);
+endmodule
+
+// L2 request tracker (for pipelining multiple requests)
+module l2_request_tracker(
+    input clk,
+    input rst,
+
+    output valid,
+    output [63:0] addr,
+    output [8:0] set_idx,
+    output [1:0] source,      // 00=L1I, 01=L1D load, 10=L1D store
+    output [3:0] l1_mshr_idx,
+    output is_store,
+
+    input allocate,
+    input [63:0] alloc_addr,
+    input [1:0] alloc_source,
+    input [3:0] alloc_l1_mshr,
+
+    input deallocate
+);
+    wire valid_reg;
+    wire next_valid = deallocate ? 1'b0 : (allocate | valid_reg);
+    dff v_ff(.d(next_valid), .clk(clk), .q(valid_reg), .qn());
+    assign valid = valid_reg;
+
+    wire [63:0] addr_reg;
+    generate for (bit = 0; bit < 64; bit = bit + 1) begin
+        wire d = allocate ? alloc_addr[bit] : addr_reg[bit];
+        dff a_ff(.d(d), .clk(clk), .q(addr_reg[bit]), .qn());
+    end endgenerate
+    assign addr = addr_reg;
+    assign set_idx = addr_reg[14:6];  // L2 set index
+
+    wire [1:0] source_reg;
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        wire d = allocate ? alloc_source[bit] : source_reg[bit];
+        dff s_ff(.d(d), .clk(clk), .q(source_reg[bit]), .qn());
+    end endgenerate
+    assign source = source_reg;
+    assign is_store = (source_reg == 2'b10);
+
+    wire [3:0] l1_mshr_reg;
+    generate for (bit = 0; bit < 4; bit = bit + 1) begin
+        wire d = allocate ? alloc_l1_mshr[bit] : l1_mshr_reg[bit];
+        dff m_ff(.d(d), .clk(clk), .q(l1_mshr_reg[bit]), .qn());
+    end endgenerate
+    assign l1_mshr_idx = l1_mshr_reg;
+endmodule
+
+// L2 writeback buffer (for evicted dirty lines)
+module l2_writeback_buffer(
+    input clk,
+    input rst,
+
+    // Write interface
+    input write_valid,
+    input [63:0] write_addr,
+    input [511:0] write_data,
+
+    // Drain interface (to L3)
+    output drain_valid,
+    output [63:0] drain_addr,
+    output [511:0] drain_data,
+    input drain_ack,
+
+    output full
+);
+    // 4-entry writeback buffer
+    wire [3:0] valid_bits;
+    wire [63:0] addrs[3:0];
+    wire [511:0] datas[3:0];
+
+    // Write pointer
+    wire [1:0] wptr_reg;
+    wire [1:0] next_wptr = write_valid ? (wptr_reg + 2'd1) : wptr_reg;
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        dff wp_ff(.d(next_wptr[bit]), .clk(clk), .q(wptr_reg[bit]), .qn());
+    end endgenerate
+
+    // Read pointer
+    wire [1:0] rptr_reg;
+    wire [1:0] next_rptr = drain_ack ? (rptr_reg + 2'd1) : rptr_reg;
+    generate for (bit = 0; bit < 2; bit = bit + 1) begin
+        dff rp_ff(.d(next_rptr[bit]), .clk(clk), .q(rptr_reg[bit]), .qn());
+    end endgenerate
+
+    // Entry storage
+    generate for (e = 0; e < 4; e = e + 1) begin
+        wire entry_write = write_valid & (wptr_reg == e);
+        wire entry_drain = drain_ack & (rptr_reg == e);
+
+        wire next_valid = entry_drain ? 1'b0 : (entry_write | valid_bits[e]);
+        dff v_ff(.d(next_valid), .clk(clk), .q(valid_bits[e]), .qn());
+
+        generate for (bit = 0; bit < 64; bit = bit + 1) begin
+            wire d = entry_write ? write_addr[bit] : addrs[e][bit];
+            dff a_ff(.d(d), .clk(clk), .q(addrs[e][bit]), .qn());
+        end endgenerate
+
+        generate for (bit = 0; bit < 512; bit = bit + 1) begin
+            wire d = entry_write ? write_data[bit] : datas[e][bit];
+            dff d_ff(.d(d), .clk(clk), .q(datas[e][bit]), .qn());
+        end endgenerate
+    end endgenerate
+
+    assign drain_valid = valid_bits[rptr_reg];
+    assign drain_addr = addrs[rptr_reg];
+    assign drain_data = datas[rptr_reg];
+    assign full = &valid_bits;
+endmodule
+
+// Complete L2 Unified Cache
+module l2_cache(
+    input clk,
+    input rst,
+
+    // L1I request interface (from arbiter)
+    input l1i_req_valid,
+    input [63:0] l1i_req_addr,
+    input [2:0] l1i_req_mshr,
+    output l1i_req_grant,
+
+    // L1D request interface (from arbiter)
+    input l1d_req_valid,
+    input [63:0] l1d_req_addr,
+    input l1d_req_is_store,
+    input [3:0] l1d_req_mshr,
+    input [511:0] l1d_req_data,  // For store writebacks
+    output l1d_req_grant,
+
+    // L1I response interface
+    output l1i_resp_valid,
+    output [511:0] l1i_resp_data,
+    output [2:0] l1i_resp_mshr,
+
+    // L1D response interface
+    output l1d_resp_valid,
+    output [511:0] l1d_resp_data,
+    output [3:0] l1d_resp_mshr,
+
+    // L3 request interface
+    output l3_req_valid,
+    output [63:0] l3_req_addr,
+    output l3_req_is_write,
+    output [511:0] l3_req_data,
+    output [4:0] l3_req_mshr_idx,
+
+    // L3 response interface
+    input l3_resp_valid,
+    input [511:0] l3_resp_data,
+    input [4:0] l3_resp_mshr_idx,
+    input l3_resp_start,
+    input l3_resp_complete,
+
+    // Status
+    output busy,
+    output mshr_full,
+
+    input flush
+);
+    // Internal arbiter
+    wire arb_req_valid;
+    wire [63:0] arb_req_addr;
+    wire [1:0] arb_req_source;
+    wire [3:0] arb_req_l1_mshr;
+    wire l2_busy;
+
+    l2_arbiter arbiter(
+        .clk(clk),
+        .rst(rst),
+        .l1i_req_valid(l1i_req_valid),
+        .l1i_req_addr(l1i_req_addr),
+        .l1i_req_mshr(l1i_req_mshr),
+        .l1i_req_grant(l1i_req_grant),
+        .l1d_req_valid(l1d_req_valid),
+        .l1d_req_addr(l1d_req_addr),
+        .l1d_req_is_store(l1d_req_is_store),
+        .l1d_req_mshr(l1d_req_mshr),
+        .l1d_req_grant(l1d_req_grant),
+        .req_valid(arb_req_valid),
+        .req_addr(arb_req_addr),
+        .req_source(arb_req_source),
+        .req_l1_mshr(arb_req_l1_mshr),
+        .l2_busy(l2_busy)
+    );
+
+    // FSM
+    wire [2:0] state;
+    wire next_idle, next_tag_lookup, next_data_read, next_miss, next_fill, next_writeback;
+
+    l2_fsm_state fsm(
+        .clk(clk),
+        .rst(rst),
+        .state(state),
+        .next_idle(next_idle),
+        .next_tag_lookup(next_tag_lookup),
+        .next_data_read(next_data_read),
+        .next_miss(next_miss),
+        .next_fill(next_fill),
+        .next_writeback(next_writeback)
+    );
+
+    wire state_idle = (state == 3'b000);
+    wire state_tag_lookup = (state == 3'b001);
+    wire state_data_read = (state == 3'b010);
+    wire state_miss = (state == 3'b011);
+    wire state_fill = (state == 3'b100);
+    wire state_writeback = (state == 3'b101);
+
+    // Latency counter (12 cycles for L2 hit)
+    wire latency_done;
+    wire [3:0] latency_count;
+    wire latency_start = state_tag_lookup & tag_hit;
+
+    l2_latency_counter lat_cnt(
+        .clk(clk),
+        .rst(rst),
+        .start(latency_start),
+        .latency(4'd12),
+        .done(latency_done),
+        .count(latency_count)
+    );
+
+    // Request tracker
+    wire req_valid;
+    wire [63:0] req_addr;
+    wire [8:0] req_set;
+    wire [1:0] req_source;
+    wire [3:0] req_l1_mshr;
+    wire req_is_store;
+
+    l2_request_tracker req_track(
+        .clk(clk),
+        .rst(rst),
+        .valid(req_valid),
+        .addr(req_addr),
+        .set_idx(req_set),
+        .source(req_source),
+        .l1_mshr_idx(req_l1_mshr),
+        .is_store(req_is_store),
+        .allocate(arb_req_valid & state_idle),
+        .alloc_addr(arb_req_addr),
+        .alloc_source(arb_req_source),
+        .alloc_l1_mshr(arb_req_l1_mshr),
+        .deallocate(next_idle)
+    );
+
+    // Tag array
+    wire tag_hit;
+    wire [3:0] tag_hit_way;
+    wire [8:0] tag_hit_set;
+    wire [3:0] victim_way;
+    wire victim_dirty;
+    wire [48:0] victim_tag;
+
+    wire fill_en = state_fill & l3_resp_valid & l3_resp_complete;
+    wire [8:0] fill_set = req_set;
+    wire [3:0] fill_way = victim_way;
+    wire [48:0] fill_tag = req_addr[63:15];
+    wire [1:0] fill_mesi = req_is_store ? 2'b11 : 2'b10;  // Modified or Exclusive
+
+    l2_tag_array tags(
+        .clk(clk),
+        .rst(rst),
+        .lookup_valid(state_tag_lookup),
+        .lookup_addr(req_addr),
+        .hit(tag_hit),
+        .hit_way(tag_hit_way),
+        .hit_set(tag_hit_set),
+        .victim_way(victim_way),
+        .victim_dirty(victim_dirty),
+        .victim_tag(victim_tag),
+        .fill_en(fill_en),
+        .fill_set(fill_set),
+        .fill_way(fill_way),
+        .fill_tag(fill_tag),
+        .fill_mesi(fill_mesi),
+        .mesi_update_en(1'b0),
+        .mesi_set(9'd0),
+        .mesi_way(4'd0),
+        .mesi_new(2'd0),
+        .invalidate_en(1'b0),
+        .invalidate_set(9'd0),
+        .invalidate_way(4'd0),
+        .flush_all(flush)
+    );
+
+    // Data array
+    wire [511:0] data_read_data;
+    wire data_read_valid;
+    wire [511:0] evict_data;
+
+    wire data_write_valid = fill_en;
+    wire [511:0] data_write_data = l3_resp_data;
+
+    l2_data_array data(
+        .clk(clk),
+        .rst(rst),
+        .read_valid(state_data_read),
+        .read_set(tag_hit_set),
+        .read_way(tag_hit_way),
+        .read_data(data_read_data),
+        .read_data_valid(data_read_valid),
+        .write_valid(data_write_valid),
+        .write_set(fill_set),
+        .write_way(fill_way),
+        .write_data(data_write_data),
+        .evict_valid(state_writeback),
+        .evict_set(req_set),
+        .evict_way(victim_way),
+        .evict_data(evict_data)
+    );
+
+    // MSHR
+    wire miss_accepted;
+    wire miss_merged;
+    wire [4:0] miss_mshr_idx;
+    wire internal_mshr_full;
+    wire mshr_l3_req_valid;
+    wire [63:0] mshr_l3_req_addr;
+    wire [4:0] mshr_l3_req_mshr_idx;
+    wire [31:0] entry_valid;
+
+    l2_mshr mshr(
+        .clk(clk),
+        .rst(rst),
+        .miss_valid(state_miss),
+        .miss_addr(req_addr),
+        .miss_set(req_set),
+        .miss_way(victim_way),
+        .miss_source(req_source),
+        .miss_l1_mshr(req_l1_mshr),
+        .miss_accepted(miss_accepted),
+        .miss_merged(miss_merged),
+        .miss_mshr_idx(miss_mshr_idx),
+        .mshr_full(internal_mshr_full),
+        .l3_req_valid(mshr_l3_req_valid),
+        .l3_req_addr(mshr_l3_req_addr),
+        .l3_req_mshr_idx(mshr_l3_req_mshr_idx),
+        .l3_resp_valid(l3_resp_valid),
+        .l3_resp_mshr_idx(l3_resp_mshr_idx),
+        .l3_resp_start(l3_resp_start),
+        .l3_resp_complete(l3_resp_complete),
+        .fill_write_complete(fill_en),
+        .fill_mshr_idx(miss_mshr_idx),
+        .entry_valid(entry_valid),
+        .entry_source(),
+        .entry_l1_mshr(),
+        .flush(flush)
+    );
+
+    // Writeback buffer
+    wire wb_write_valid = state_writeback & victim_dirty;
+    wire [63:0] wb_addr = {victim_tag, req_set, 6'b0};
+    wire wb_drain_valid;
+    wire [63:0] wb_drain_addr;
+    wire [511:0] wb_drain_data;
+    wire wb_full;
+
+    l2_writeback_buffer wb_buf(
+        .clk(clk),
+        .rst(rst),
+        .write_valid(wb_write_valid),
+        .write_addr(wb_addr),
+        .write_data(evict_data),
+        .drain_valid(wb_drain_valid),
+        .drain_addr(wb_drain_addr),
+        .drain_data(wb_drain_data),
+        .drain_ack(l3_resp_valid & ~mshr_l3_req_valid),  // Drain when L3 not busy with reads
+        .full(wb_full)
+    );
+
+    // FSM transitions
+    assign next_tag_lookup = state_idle & arb_req_valid;
+    assign next_data_read = state_tag_lookup & tag_hit;
+    assign next_miss = state_tag_lookup & ~tag_hit & ~internal_mshr_full;
+    assign next_writeback = state_miss & victim_dirty & ~wb_full;
+    assign next_fill = (state_miss & ~victim_dirty) | (state_writeback);
+    assign next_idle = (state_data_read & latency_done) |
+                      (state_fill & l3_resp_valid & l3_resp_complete) |
+                      (state_tag_lookup & ~tag_hit & internal_mshr_full);  // Stall if MSHR full
+
+    assign l2_busy = ~state_idle | wb_full | internal_mshr_full;
+
+    // L3 request mux (prioritize reads over writebacks)
+    assign l3_req_valid = mshr_l3_req_valid | wb_drain_valid;
+    assign l3_req_addr = mshr_l3_req_valid ? mshr_l3_req_addr : wb_drain_addr;
+    assign l3_req_is_write = ~mshr_l3_req_valid & wb_drain_valid;
+    assign l3_req_data = wb_drain_data;
+    assign l3_req_mshr_idx = mshr_l3_req_mshr_idx;
+
+    // Response routing (handled by response demux in arbiter module)
+    wire is_l1i_resp = (req_source == 2'b00) & latency_done;
+    wire is_l1d_resp = (req_source != 2'b00) & latency_done;
+
+    assign l1i_resp_valid = is_l1i_resp;
+    assign l1i_resp_data = data_read_data;
+    assign l1i_resp_mshr = req_l1_mshr[2:0];
+
+    assign l1d_resp_valid = is_l1d_resp;
+    assign l1d_resp_data = data_read_data;
+    assign l1d_resp_mshr = req_l1_mshr;
+
+    // Status outputs
+    assign busy = l2_busy;
+    assign mshr_full = internal_mshr_full;
+endmodule
